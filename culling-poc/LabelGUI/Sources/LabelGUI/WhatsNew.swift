@@ -31,32 +31,27 @@ enum WhatsNew {
     }
 
     /// 这一版新增的条目（两三条到五条，一条一句话，能「带我去」的都带上）。发下一版时整张换掉、version 跟着改。
-    /// 1.33.1 是补丁版：只在最前面加了 CFexpress 那条（换掉相册出血），1.33.0 的其它几条留着 —— 从 1.32 直接升上来的人
-    /// 还得看到「老场次要重新分析一次」。
-    static let notes = Notes(version: "1.33.1", entries: [
-        Entry(id: "cfexpress",
-              title: "CFexpress 卡认得出来了",
-              detail: "不少读卡器把 CFB 卡报成外接固定磁盘，以前插上没反应，直接打开卡上的文件夹时写保护也不起作用。现在照样弹导入框，移废片、写 XMP 都不会动卡。",
+    /// 最后两条是前面版本的，特意留着：跳着升级的人（1.32 直接到 1.34）只看得到这张表，「重新分析一次」不能漏。
+    static let notes = Notes(version: "1.34.0", entries: [
+        Entry(id: "import-videos",
+              title: "插卡导入，视频也一起导",
+              detail: "视频放进当天文件夹里的「视频」子文件夹。照片先导完再导视频，一样逐个校验、绝不覆盖，开着备份也备份一份。以前只导过照片的卡，再插一次就能补上视频。",
               destination: .batch),
-        Entry(id: "reanalyze-once",
-              title: "老场次要重新分析一次",
-              detail: "判虚焦、闭眼、曝光、人脸质量的算法都改了。打开以前分析过的拍摄点「重新分析」，整场重算一次；改判过的、客户选中的都保留，没重新分析前判决和升级前一样。",
-              destination: .batch),
-        Entry(id: "focus",
-              title: "判虚焦改看眼睛的「对焦」",
-              detail: "只量眼眉那一块对没对上焦：暗一两档、逆光、特写的清楚照片不再被冤，焦点落在嘴上、眼睛发虚的也抓得到。右栏第一根滑杆改名「对焦下限」，宽松 45 / 标准 60 / 严格 70。",
-              destination: .batch),
-        Entry(id: "eyes-exposure",
-              title: "闭眼、曝光判得更准",
-              detail: "歪着头闭眼认得出，垂眼往下看的不算闭眼；白底、黑底、逆光的人像不再被判「曝光裁切」，只看人本身。",
+        Entry(id: "import-videos-toggle",
+              title: "不想导视频可以关掉",
+              detail: "导入框里的「视频也导入」，会记住你的选择。视频太大放不下、光照片放得下时，会提示你关掉它。",
               destination: nil),
-        Entry(id: "context-menu-drag",
-              title: "照片能右键、能拖出去",
-              detail: "右键改判、在访达中显示、用别的 app 打开、放进拼图托盘；拖到访达是复制原片，拖到 Capture One / Lightroom 的图标上就用它打开。",
-              destination: .batch),
-        Entry(id: "export-presets",
-              title: "导出能存预设、挑范围",
-              detail: "「小红书」「朋友圈」这样的设置存成预设，勾几套一次导完；范围可以只导选中的、客户选中的，或者当前筛选下的。",
+        Entry(id: "videos-outside-dcim",
+              title: "DCIM 以外的视频会提醒你",
+              detail: "只导 DCIM 里的视频。PRIVATE 等几个相机常用的文件夹里还有视频时，导之前和导完都会提醒：先别格式化，自己拷出来。别的位置不会查，格式化前请自己确认。",
+              destination: nil),
+        Entry(id: "cfexpress",
+              title: "CFexpress 卡认得出来了（1.33.1 起）",
+              detail: "不少读卡器把 CFB 卡报成外接固定磁盘，以前插上没反应，直接打开卡上的文件夹时写保护也不起作用。",
+              destination: nil),
+        Entry(id: "reanalyze-once",
+              title: "从 1.32 或更早升上来：老场次重新分析一次",
+              detail: "1.33 起判虚焦、闭眼、曝光、人脸质量的算法都改了。打开以前分析过的拍摄点「重新分析」，整场重算一次；改判过的、客户选中的都保留。已经重新分析过的不用再来。",
               destination: .batch),
     ])
 
