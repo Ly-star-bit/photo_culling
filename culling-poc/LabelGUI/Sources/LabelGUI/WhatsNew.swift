@@ -31,7 +31,13 @@ enum WhatsNew {
     }
 
     /// 这一版新增的条目（两三条到五条，一条一句话，能「带我去」的都带上）。发下一版时整张换掉、version 跟着改。
-    static let notes = Notes(version: "1.33.0", entries: [
+    /// 1.33.1 是补丁版：只在最前面加了 CFexpress 那条（换掉相册出血），1.33.0 的其它几条留着 —— 从 1.32 直接升上来的人
+    /// 还得看到「老场次要重新分析一次」。
+    static let notes = Notes(version: "1.33.1", entries: [
+        Entry(id: "cfexpress",
+              title: "CFexpress 卡认得出来了",
+              detail: "不少读卡器把 CFB 卡报成外接固定磁盘，以前插上没反应，直接打开卡上的文件夹时写保护也不起作用。现在照样弹导入框，移废片、写 XMP 都不会动卡。",
+              destination: .batch),
         Entry(id: "reanalyze-once",
               title: "老场次要重新分析一次",
               detail: "判虚焦、闭眼、曝光、人脸质量的算法都改了。打开以前分析过的拍摄点「重新分析」，整场重算一次；改判过的、客户选中的都保留，没重新分析前判决和升级前一样。",
@@ -52,10 +58,6 @@ enum WhatsNew {
               title: "导出能存预设、挑范围",
               detail: "「小红书」「朋友圈」这样的设置存成预设，勾几套一次导完；范围可以只导选中的、客户选中的，或者当前筛选下的。",
               destination: .batch),
-        Entry(id: "album-bleed",
-              title: "相册出血补足 3mm",
-              detail: "以前实际只有 2.96mm，以前做的相册打开就自动改好；挪照片、加照片以后，手动裁满的格子也不会再被改回留白。",
-              destination: nil),
     ])
 
     /// 记「上次见过哪一版」的键（app 自己的 UserDefaults 域；自检写进参数域，不碰这里）。
