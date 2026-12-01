@@ -463,7 +463,8 @@ final class QuitSelfTestHarness {
         func plan(_ source: URL, into name: String) -> CardImporter.Plan? {
             let dest = work.appendingPathComponent(name, isDirectory: true)
             try? fm.removeItem(at: dest)
-            return try? CardImporter.plan(source: source, destination: dest, ledger: .load(from: ledgerURL), includeImported: true)
+            return try? CardImporter.plan(source: source, destination: dest, ledger: .load(from: ledgerURL), includeImported: true,
+                                          includeVideos: true)
         }
         func settled() -> Bool { !store.isRunning && store.longTasks.active.isEmpty }
         if let p = plan(card, into: "card-nr1-done") {

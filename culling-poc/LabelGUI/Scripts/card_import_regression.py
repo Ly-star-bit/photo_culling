@@ -47,7 +47,7 @@ for n in [2, 3, 4]:
     put(f"DCIM/100CANON/IMG_000{n}.CR3", rand(3 << 20))
     put(f"DCIM/100CANON/IMG_000{n}.JPG", rand(1_000_000 + n * 1000))
 put("DCIM/100CANON/IMG_0005.JPG", rand(900_000))
-put("DCIM/100CANON/MVI_0006.MP4", rand(2 << 20))          # 视频：不导
+put("DCIM/100CANON/MVI_0006.MP4", rand(2 << 20))          # 视频：放进「视频」子文件夹
 put("DCIM/100CANON/MVI_0006.THM", rand(9000))             # 缩略图：不导
 put("DCIM/100CANON/._IMG_0001.JPG", rand(4096))           # AppleDouble：不导
 # 101CANON：编号转了一圈，又是 IMG_0001，内容不一样 → 整组改名 IMG_0001_2
@@ -100,15 +100,17 @@ print("A. 新卡导入")
 r = run(DATA1, D1)
 check(r.returncode == 0, "退出码 0")
 expected = ["IMG_0001.CR3", "IMG_0001.JPG", "IMG_0001_2.CR3", "IMG_0001_2.JPG", "IMG_0002.CR3", "IMG_0002.JPG",
-            "IMG_0003.CR3", "IMG_0003.JPG", "IMG_0004.CR3", "IMG_0004.JPG", "IMG_0005.JPG"]
+            "IMG_0003.CR3", "IMG_0003.JPG", "IMG_0004.CR3", "IMG_0004.JPG", "IMG_0005.JPG", "视频"]
 check(listing(D1) == expected, f"目标文件 = {listing(D1)}")
+check(listing(os.path.join(D1, "视频")) == ["MVI_0006.MP4"], f"视频在「视频」子文件夹里，缩略图 THM 没导（{listing(os.path.join(D1, '视频'))}）")
 pairs = {"IMG_0001.CR3": "DCIM/100CANON/IMG_0001.CR3", "IMG_0001.JPG": "DCIM/100CANON/IMG_0001.JPG",
          "IMG_0001_2.CR3": "DCIM/101CANON/IMG_0001.CR3", "IMG_0001_2.JPG": "DCIM/101CANON/IMG_0001.JPG",
-         "IMG_0005.JPG": "DCIM/100CANON/IMG_0005.JPG"}
+         "IMG_0005.JPG": "DCIM/100CANON/IMG_0005.JPG", "视频/MVI_0006.MP4": "DCIM/100CANON/MVI_0006.MP4"}
 check(all(sha(os.path.join(D1, k)) == sha(src(v)) for k, v in pairs.items()), "内容和卡上逐字节一致（含改名的 101CANON）")
-check(all(int(os.stat(os.path.join(D1, f)).st_mtime) == int(OLD) for f in listing(D1)), "修改时间和原片一样")
+check(all(int(os.stat(os.path.join(D1, f)).st_mtime) == int(OLD)
+          for f in [n for n in listing(D1) if n != "视频"] + ["视频/MVI_0006.MP4"]), "修改时间和原片一样（视频也是）")
 ledger = json.load(open(os.path.join(DATA1, "import_ledger.json")))["entries"]
-check(len(ledger) == 11, f"账本 11 条（实际 {len(ledger)}）")
+check(len(ledger) == 12, f"账本 12 条：11 个照片文件 + 1 个视频（实际 {len(ledger)}）")
 renamed = [k for k, v in ledger.items() if v["dest"].endswith("IMG_0001_2.CR3")]
 check(len(renamed) == 1 and renamed[0].startswith("IMG_0001.CR3|"), "改名的那张在账本里按卡上原名记")
 
@@ -138,7 +140,7 @@ check(r.returncode == 0, "退出码 0")
 want = sorted(["IMG_0001.CR3", "IMG_0001.JPG", "IMG_0001_2.CR3", "IMG_0001_2.JPG",
                "IMG_0002.JPG", "IMG_0002_2.CR3", "IMG_0002_2.JPG",
                "IMG_0003.xmp", "IMG_0003_2.CR3", "IMG_0003_2.JPG",
-               "IMG_0004.CR3", "IMG_0004.JPG", "IMG_0005.JPG", "IMG_0005_2.JPG"])
+               "IMG_0004.CR3", "IMG_0004.JPG", "IMG_0005.JPG", "IMG_0005_2.JPG", "视频"])
 check(listing(D2) == want, f"目标文件 = {listing(D2)}")
 check(all(sha(os.path.join(D2, f)) == h for f, h in planted.items()), "预先放的文件一个字节没动")
 check(sha(os.path.join(D2, "IMG_0005_2.JPG")) == sha(src("DCIM/100CANON/IMG_0005.JPG")), "同大小不同内容 → 改名导入，没当成已有")
@@ -1010,6 +1012,166 @@ check(folder.endswith("/" + TODAY + " 张三") and "已改到" not in r.stdout a
       f"打开的是记在拔掉的盘上的那一场，不说「照片路径已改到现在的位置」，没接着分析（{line}）")
 check("不是这一场的照片" in err and "重新定位文件夹" in err, f"红条说原路径上的不是这一场的照片、照片路径没改（{err}）")
 check("改个名" in notice, f"导入横幅说新导的这批没打开、要先改名（{notice}）")
+
+# ---------- 视频（2026-12-01）：放进目标里的「视频」子文件夹，照片先导完再导视频 ----------
+def vids(dest):
+    return listing(os.path.join(dest, "视频"))
+
+
+def vsha(dest, name):
+    return sha(os.path.join(dest, "视频", name))
+
+
+def data_sha(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+print("V1. 没有视频的卡：不建「视频」文件夹")
+d = os.path.join(WORK, "dest_v1")
+r = run_card(mkcard("card_v1", {"DCIM/100CANON/IMG_0001.JPG": rand(9000)}), os.path.join(WORK, "data_v1"), d)
+check(r.returncode == 0 and listing(d) == ["IMG_0001.JPG"], f"只有照片（{listing(d)}）")
+
+print("V2. 重名：名字只和「视频」里的比，不覆盖、改名 _2 / _3；和同名的照片互不影响")
+vf = {"DCIM/100_PANA/P1000001.JPG": rand(9000), "DCIM/100_PANA/P1000001.MOV": rand(300_000),
+      "DCIM/101_PANA/P1000001.MOV": rand(300_000), "DCIM/101_PANA/P1000001.MP4": rand(200_000)}
+vcard = mkcard("card_v2", vf)
+vcard_before = tree(vcard)
+d = os.path.join(WORK, "dest_v2")
+data_v2 = os.path.join(WORK, "data_v2")
+os.makedirs(os.path.join(d, "视频"))
+old_clip = os.path.join(d, "视频", "p1000001.mov")      # 大小写不同也算重名
+open(old_clip, "wb").write(os.urandom(300_000))         # 同大小、不同内容
+old_sha = sha(old_clip)
+r = run_card(vcard, data_v2, d)
+check(r.returncode == 0 and listing(d) == ["P1000001.JPG", "视频"], f"照片没因为同名的视频改名（{listing(d)}）")
+check(vids(d) == ["P1000001.MP4", "P1000001_2.MOV", "P1000001_3.MOV", "p1000001.mov"], f"视频 = {vids(d)}")
+check(sha(old_clip) == old_sha, "原来那个视频一个字节没动")
+check(vsha(d, "P1000001_2.MOV") == data_sha(vf["DCIM/100_PANA/P1000001.MOV"])
+      and vsha(d, "P1000001_3.MOV") == data_sha(vf["DCIM/101_PANA/P1000001.MOV"])
+      and vsha(d, "P1000001.MP4") == data_sha(vf["DCIM/101_PANA/P1000001.MP4"]), "三个视频都和卡上逐字节一致")
+check("2 个视频和「视频」里别的文件重名" in r.stdout and "导入完成：1 张、3 个视频" in r.stdout, "摘要说导了几个、改了几个名")
+
+print("V3. 再插一次：视频按账本跳过；勾重导导进同一个文件夹：认出一模一样的，不多出 _2")
+r = run_card(vcard, data_v2, d)
+check("要导入 0 个" in r.stdout and "以前导入过 3 个" in r.stdout, "以前导入过 3 个视频")
+r = run_card(vcard, data_v2, d, "--reimport")
+check("要导入 0 个" in r.stdout and "已有 3 个" in r.stdout and len(vids(d)) == 4, f"已有 3 个，没多（{vids(d)}）")
+check(tree(vcard) == vcard_before, "卡没被动过")
+
+print("V4. 视频导到一半取消：照片都在，视频没有半截、不记账本；再插一次只补视频")
+big = {"DCIM/100_PANA/A0000001.MOV": os.urandom(40 << 20), "DCIM/100_PANA/P1000001.JPG": rand(9000),
+       "DCIM/100_PANA/P1000002.JPG": rand(9000)}
+bigcard = mkcard("card_v4", big)
+d, data_v4 = os.path.join(WORK, "dest_v4"), os.path.join(WORK, "data_v4")
+r = run_card(bigcard, data_v4, d, "--cancel-at-bytes", str(12 << 20))
+check("已取消导入：导进来 2 张" in r.stdout and "照片已经全部导完" in r.stdout, "照片先导完（名字排在视频后面也一样），取消时说照片都在")
+left = os.listdir(os.path.join(d, "视频")) if os.path.isdir(os.path.join(d, "视频")) else []
+check([n for n in listing(d) if n != "视频"] == ["P1000001.JPG", "P1000002.JPG"] and left == [], f"没有半截视频、没有 .part（{left}）")
+check(len(ledger_dests(data_v4)) == 2, "账本只有两张照片")
+r = run_card(bigcard, data_v4, d)
+check(r.returncode == 0 and "导入完成：1 个视频" in r.stdout and vids(d) == ["A0000001.MOV"]
+      and vsha(d, "A0000001.MOV") == data_sha(big["DCIM/100_PANA/A0000001.MOV"]), "再插一次只导那个视频，逐字节一致")
+
+print("V5. 只有视频的卡（走界面那条路）：导进来、说在哪；不打开、不分析一个没有照片的文件夹")
+only = mkcard("card_v5", {"DCIM/100_PANA/P1000009.MP4": rand(50_000)})
+d = os.path.join(WORK, "dest_v5")
+r = run_card(only, os.path.join(WORK, "data_v5"), d, "--via-store")
+check(listing(d) == ["视频"] and vids(d) == ["P1000009.MP4"], f"视频导进来了（{vids(d)}）")
+check("现在打开的：- ·" in r.stdout and "lastError" not in r.stdout, "没打开、没报「没有照片」")
+check("1 个视频导到了" in r.stdout and "dest_v5/视频" in r.stdout, "提醒说导到了哪")
+
+print("V6. 「视频也导入」关着：不导、不建文件夹、照实说；重做计划（走界面那条路）和记住的设置也照它来")
+d = os.path.join(WORK, "dest_v6")
+r = run_card(vcard, os.path.join(WORK, "data_v6"), d, "--no-videos")
+check(r.returncode == 0 and listing(d) == ["P1000001.JPG"], f"只有照片（{listing(d)}）")
+check("3 个视频没导（「视频也导入」关着）" in r.stdout, "导完照实说有 3 个视频没导")
+d = os.path.join(WORK, "dest_v6b")
+r = run_card(vcard, os.path.join(WORK, "data_v6b"), d, "--no-videos", "--via-store", "--no-analyze")
+check(listing(d) == ["P1000001.JPG"] and "3 个视频没导" in r.stdout, f"重做的计划没把视频又加回来（{listing(d)}）")
+data_v6c = os.path.join(WORK, "data_v6c")
+d = os.path.join(WORK, "dest_v6c")
+run_card(vcard, data_v6c, d, "--no-videos", "--save-settings", "--plan-only")
+r = run_card(vcard, data_v6c, d, "--use-saved-settings", "--plan-only")
+check("不导入（关着），没导过的 3 个" in r.stdout, "记住了，下次照它来")
+
+print("V7. 目标里的「视频」是个替身 / 文件：视频不导、也不顺着替身写出去；照片照常，提醒先别格式化")
+for kind in ["替身", "文件"]:
+    d = os.path.join(WORK, "dest_v7_" + kind)
+    elsewhere = os.path.join(WORK, "elsewhere_" + kind)
+    os.makedirs(d)
+    os.makedirs(elsewhere)
+    spot = os.path.join(d, "视频")
+    if kind == "替身":
+        # 替身指到的地方正好有一份一样的：也不能当成「已经有了」记进账本。
+        open(os.path.join(elsewhere, "P1000001.MP4"), "wb").write(vf["DCIM/101_PANA/P1000001.MP4"])
+        os.symlink(elsewhere, spot)
+    else:
+        open(spot, "w").write("x")
+    before7 = tree(elsewhere)
+    data7 = os.path.join(WORK, "data_v7_" + kind)
+    r = run_card(vcard, data7, d)
+    check(r.returncode != 0 and os.path.exists(os.path.join(d, "P1000001.JPG")) and tree(elsewhere) == before7,
+          f"{kind}：照片导进来了，外面没多出文件")
+    check("不是文件夹" in r.stdout and "3 个文件没导进来" in r.stdout and "先别格式化" in r.stdout, f"{kind}：说清楚为什么、先别格式化")
+    check(len(ledger_dests(data7)) == 1, f"{kind}：账本只有那张照片")
+
+print("V8. 第二份备份也有「视频」子文件夹；备份里重名的两边一起换名；后来才开备份的补得上")
+d, broot = os.path.join(WORK, "dest_v8"), os.path.join(WORK, "backup_v8")
+bd = os.path.join(broot, "dest_v8")
+os.makedirs(os.path.join(bd, "视频"))
+other = os.path.join(bd, "视频", "P1000001.MP4")
+open(other, "wb").write(rand(5000))
+other_sha = sha(other)
+data_v8 = os.path.join(WORK, "data_v8")
+r = run_card_env(vcard, data_v8, d, {}, "--backup", broot)
+check(r.returncode == 0 and vids(d) == ["P1000001.MOV", "P1000001_2.MOV", "P1000001_2.MP4"], f"主目标 = {vids(d)}")
+check(vids(bd) == ["P1000001.MOV", "P1000001.MP4", "P1000001_2.MOV", "P1000001_2.MP4"] and sha(other) == other_sha
+      and all(vsha(d, n) == vsha(bd, n) for n in vids(d)), "备份里两边一样，原来那个没动")
+check(listing(bd) == ["P1000001.JPG", "视频"] and "另备份 4 个文件" in r.stdout
+      and all(x.startswith(d) or x.startswith(os.path.realpath(d)) for x in ledger_dests(data_v8)), "照片也备份了，账本只记主目标")
+broot2 = os.path.join(WORK, "backup_v8b")
+os.makedirs(broot2)
+r = run_card_env(vcard, data_v8, d, {}, "--backup", broot2, "--reimport")
+check(r.returncode == 0 and "补备份 4 个" in r.stdout and len(vids(d)) == 3
+      and all(vsha(os.path.join(broot2, "dest_v8"), n) == vsha(d, n) for n in vids(d)), "换一块备份盘、勾重导：只从主目标补备份，视频也补上")
+
+print("V9. 换了一天勾重导：「以前导到」说的是那一天的文件夹，不是里面的「视频」")
+data_v9 = os.path.join(WORK, "data_v9")
+day1 = os.path.join(WORK, "v9_20261001")
+broot = os.path.join(WORK, "backup_v9")
+os.makedirs(broot)
+run_card(only, data_v9, day1)
+r = run_card_env(only, data_v9, os.path.join(WORK, "v9_20261002"), {}, "--backup", broot, "--reimport", "--plan-only")
+check("重导提醒：以前导到" in r.stdout and "v9_20261001，" in r.stdout and "v9_20261001/视频" not in r.stdout, "写的是 v9_20261001")
+
+print("V10. DCIM 以外的视频：不导，但数出来、提醒先别格式化；低码率代理（SUB）和别的文件夹不数")
+outside = mkcard("card_v10", {"DCIM/100MSDCF/DSC00001.JPG": rand(9000), "PRIVATE/M4ROOT/CLIP/C0001.MP4": rand(9000),
+                              "PRIVATE/M4ROOT/SUB/C0001S03.MP4": rand(900), "PRIVATE/AVCHD/BDMV/STREAM/00000.MTS": rand(9000),
+                              "电影/不相干.mp4": rand(9000)})
+d = os.path.join(WORK, "dest_v10")
+r = run_card(outside, os.path.join(WORK, "data_v10"), d)
+notice = next((x for x in r.stdout.splitlines() if x.startswith("导入提醒：")), "")
+check(listing(d) == ["DSC00001.JPG"], f"只导了照片（{listing(d)}）")
+check("DCIM 以外还有 2 个视频不会导入" in notice and "PRIVATE/" in notice and "先别格式化" in notice
+      and "再插一次" not in notice, f"提醒：{notice}")
+
+print("V11. 视频放不下、光照片放得下：说得出来（关掉「视频也导入」就能导）")
+png = os.path.join(WORK, "v11.png")
+r = subprocess.run([BIN, "--card-ui", bigcard, png, "--dest", os.path.join(WORK, "dest_v11"), "--free-bytes", str((1 << 30) + (5 << 20))],
+                   env=dict(os.environ, LABELGUI_DATA_DIR=os.path.join(WORK, "data_v11")), capture_output=True, text=True, timeout=120)
+check("空间不够" in r.stdout and "光照片放得下，视频放不下" in r.stdout, "连视频一起不够，光照片够")
+
+if not ROOT_USER:
+    print("V12. 视频读不出来：照片照常、提醒先别格式化；连着读不出来停下了，照片照样打开")
+    files12 = {"DCIM/100_PANA/P1000001.JPG": rand(9000)}
+    files12.update({f"DCIM/100_PANA/V{i:07d}.MOV": rand(2000) for i in range(10)})
+    bad = mkcard("card_v12", files12)
+    for i in range(10):
+        os.chmod(os.path.join(bad, f"DCIM/100_PANA/V{i:07d}.MOV"), 0)
+    d = os.path.join(WORK, "dest_v12")
+    r = run_card(bad, os.path.join(WORK, "data_v12"), d, "--via-store", "--no-analyze")
+    check("10 个文件没导进来" in r.stdout and "先别格式化" in r.stdout, "10 个视频都算没导进来（后面没试的也算），先别格式化")
+    check("现在打开的：" in r.stdout and "dest_v12 ·" in r.stdout and vids(d) == [], "照片都导完了：照样打开那个文件夹")
 
 print("F. 存储卡从头到尾没被动过")
 check(tree(CARD) == card_before, "卡上每个文件的大小 / 修改时间 / SHA-256 都和开始时一样")

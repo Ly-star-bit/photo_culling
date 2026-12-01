@@ -30,7 +30,10 @@ extension CardImporter {
         /// 第二份备份的根目录（在它里面建和导入位置同名的文件夹）；backupEnabled 关着就不备份（位置留着，再打开不用重选）。
         var backup: SavedFolder?
         var backupEnabled: Bool?
+        /// 视频也导入（放进「视频」子文件夹）。没记过 = 导。
+        var importVideos: Bool?
 
+        var videosOn: Bool { importVideos != false }
         var backupOn: Bool { backupEnabled == true && backup != nil }
 
         static let fileName = "card_import_settings.json"

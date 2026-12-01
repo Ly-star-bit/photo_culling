@@ -18,6 +18,10 @@ import Darwin
 //    不能顶替卡上的原片。
 // 6. 卡上有读不出来的地方、有没导的文件，都要说出来，不能装作卡上就这么多。
 //
+// 视频（2026-12-01）：DCIM 里的视频放进目标里的「视频」子文件夹（第二份备份里也是），走同一个 copyOne、同一本账本。
+// 和照片分开算：照片先导完再导视频；每个视频自己一条，不和同名的照片配对。DCIM 以外的视频（索尼的 PRIVATE/M4ROOT、
+// AVCHD……靠自己那套目录结构认片段，拆出来会丢信息）不导，但要数出来、提醒先别格式化。
+//
 // 「以前导入过」记在 appDataDir/import_ledger.json：原文件名|大小|指纹（头尾各 64KB 的 SHA-256）。
 // 只有复制并校验通过、或整份比对一致的才记。不用修改时间 —— FAT 卡的时间只精确到 2 秒，
 // 有的读卡器 / 系统组合还会改写它。
@@ -35,6 +39,12 @@ enum CardImporter {
     static let sidecarExtensions: Set<String> = [
         "thm", "lrv", "lrf", "ctg", "xml", "xmp", "dat", "ind", "bdm", "cpi", "mpl", "bin", "ini", "db", "tmp", "lst",
     ]
+    /// 视频放进目标里的这个子文件夹。不加进 ImageLoader.excludedSubfolders：分析本来就不认视频，加了反而会把用户自己
+    /// 叫「视频」的文件夹里的照片漏掉。
+    static let videoSubfolder = "视频"
+    /// 卡根目录下、DCIM 以外相机会放视频的地方：只数、不导。不扫整张卡 —— 根目录有 DCIM 的外置硬盘也算卡，
+    /// 别去翻一遍 4TB 的盘。
+    static let outsideVideoRoots = ["PRIVATE", "M4ROOT", "XDROOT", "CONTENTS", "AVCHD"]
     static let ledgerFileName = "import_ledger.json"
     /// 空间余量：导完系统盘至少还剩 1 GB。
     static let spaceMargin: Int64 = 1 << 30
@@ -59,6 +69,38 @@ enum CardImporter {
         let originalName: String
         /// 同一张照片（RAW+JPG）的几个文件共用一个：数「张」、复制时整张一起看。
         let shot: String
+        /// 视频：写进「视频」子文件夹（folder(in:)），不算「张」。
+        var isVideo = false
+
+        /// 这个文件该写进哪个文件夹（root = 导入位置或备份位置）。requireInside 拿它比，不拿 target 自己的上一级比。
+        func folder(in root: URL) -> URL {
+            isVideo ? root.appendingPathComponent(CardImporter.videoSubfolder, isDirectory: true) : root
+        }
+    }
+
+    /// 视频那一半的计划（照片那一半是 Plan.copies 那些）。
+    struct VideoPlan {
+        /// 这次导不导视频（确认框「视频也导入」）。不导也照样数：要说清楚有几个没导。
+        var included = true
+        var copies: [Copy] = []
+        /// 「视频」里已经有、整份逐字节一样的。
+        var alreadyThere: [(key: String, path: String)] = []
+        /// 没导过的（勾了重导就是全部）：个数、字节 —— 「视频也导入」关着时也照样算。
+        var newCount = 0
+        var newBytes: Int64 = 0
+        var skippedImported = 0
+        var skippedInDest = 0
+        var renamed = 0
+        var renamedExample: String?
+        /// 目标里的「视频」不是文件夹（是个文件 / 替身）：视频放不进去，照片照常导。
+        var folderIssue: String?
+        /// DCIM 以外的视频：个数和一个例子（相对卡根目录的路径）。不导。
+        var outsideCount = 0
+        var outsideExample: String?
+
+        var bytes: Int64 { copies.reduce(0) { $0 + $1.size } }
+        /// 关着「视频也导入」、没导的视频（个）。
+        var leftOut: Int { included ? 0 : newCount }
     }
 
     struct Plan: Identifiable {
@@ -95,7 +137,9 @@ enum CardImporter {
         let unconfirmedHalves: Int
         /// 目标里同主名只有另一类、文件头确认是同一帧（RAW、JPG 分卡存的另一张卡）：补在旁边、不改名（张）。
         let pairedShots: Int
+        /// DCIM 里的视频（个，导过的也算）。
         let videoCount: Int
+        let videos: VideoPlan
         /// 不是照片、不是视频、也不是相机配套小文件的（录音备注、不认识的格式）：个数和几个例子。
         let otherCount: Int
         let otherExamples: [String]
@@ -111,17 +155,22 @@ enum CardImporter {
         /// 带着确认时的这一个（重做的计划是现在的样子：排队时盘被拔、原路径留下空文件夹的话，现在算出来的就是系统盘）。
         var mustExistVolume: String?
 
-        var totalBytes: Int64 { copies.reduce(0) { $0 + $1.size } }
+        /// 照片 + 视频：空间、进度条都按它算。
+        var totalBytes: Int64 { photoBytes + videos.bytes }
+        var photoBytes: Int64 { copies.reduce(0) { $0 + $1.size } }
+        var fileCount: Int { copies.count + videos.copies.count }
+        /// 有新的照片或视频要导（只有视频的卡也要问）。
+        var hasNew: Bool { fileCount > 0 }
         var shotCount: Int { Set(copies.map(\.shot)).count }
         var rawCount: Int { copies.filter { CardImporter.rawLikeExtensions.contains($0.target.pathExtension.lowercased()) }.count }
         var enoughSpace: Bool { primaryEnoughSpace && backupEnoughSpace }
-        /// 有事可做：有新照片要导，或者（勾了重导时）只是要补备份。
-        var hasWork: Bool { !copies.isEmpty || (backup?.fileCount ?? 0) > 0 }
+        /// 有事可做：有新照片、新视频要导，或者（勾了重导时）只是要补备份。
+        var hasWork: Bool { hasNew || (backup?.fileCount ?? 0) > 0 }
         /// 勾了「以前导入过的也再导一遍」、开着备份，以前导到的那个文件夹还在、却不是这次的目标（换了一天，或者上次是
         /// 「这次导进一个已有的文件夹」）：多半是照提醒来补备份的，可这样会整张再复制一份到新文件夹（备份也写进新的同名
         /// 文件夹），原来那份备份照样缺着。确认框提醒一句、给「改成导进那个文件夹」（审查发现）。
         var reimportElsewhere: URL? {
-            guard includeImported, backup != nil, !copies.isEmpty, let first = previousFolders.first else { return nil }
+            guard includeImported, backup != nil, hasNew, let first = previousFolders.first else { return nil }
             let folder = URL(fileURLWithPath: first).standardizedFileURL
             let here = destination.standardizedFileURL
             guard folder.path != here.path, folder.resolvingSymlinksInPath().path != here.resolvingSymlinksInPath().path,
@@ -185,7 +234,17 @@ enum CardImporter {
         var plannedFiles = 0
         var copiedFiles = 0
         var copiedShots = 0
+        var copiedVideos = 0
         var copiedBytes: Int64 = 0
+        /// 照片那一半都走完了（后面只剩视频）：视频导到一半停了，照片照样能打开、分析。
+        var photosDone = false
+        /// 关着「视频也导入」、没导的视频；DCIM 以外、不导的视频和一个例子（都照搬计划）。
+        var videosLeftOut = 0
+        var videosOutside = 0
+        var videosOutsideExample: String?
+        /// 和「视频」里别的文件重名、改了名的视频（个）和一个例子。
+        var renamedVideos = 0
+        var renamedVideoExample: String?
         var failed: [Failure] = []
         var cancelled = false
         /// 整个停下来的原因（卡拔了、盘满了、空间不够、目标建不出来）。
@@ -400,8 +459,9 @@ enum CardImporter {
 
     /// `progress`：要整份比对目标里的同名文件时说一声（重导进同一个文件夹时可能要读很久）。
     /// `backup`：第二份备份写到哪（Target 的 destination / mustExist；没开备份 = nil）。
+    /// `includeVideos`：视频也导（不给默认值：漏传一处，重做的计划就和确认框上看到的不一样）。
     static func plan(source: URL, destination: URL, mustExist: URL? = nil, backup: Target? = nil,
-                     ledger: Ledger, includeImported: Bool,
+                     ledger: Ledger, includeImported: Bool, includeVideos: Bool,
                      cancel: AnalysisEngine.CancelFlag? = nil,
                      progress: ((String) -> Void)? = nil) throws -> Plan {
         let fm = FileManager.default
@@ -429,7 +489,7 @@ enum CardImporter {
             throw ImportError.unreadable(scanRoot.path)
         }
         var files: [CardFile] = []
-        var videos = 0
+        var videoFiles: [CardFile] = []
         var others: [String] = []
         for case let url as URL in enumerator {
             if cancel?.isSet == true { throw ImportError.cancelled }
@@ -451,14 +511,44 @@ enum CardImporter {
                 files.append(CardFile(url: url, name: name, ext: url.pathExtension, size: Int64(v.fileSize ?? 0),
                                       modified: v.contentModificationDate, created: v.creationDate))
             } else if videoExtensions.contains(ext) {
-                videos += 1
+                videoFiles.append(CardFile(url: url, name: name, ext: url.pathExtension, size: Int64(v.fileSize ?? 0),
+                                           modified: v.contentModificationDate, created: v.creationDate))
             } else if !sidecarExtensions.contains(ext) {
                 others.append(name)
             }
         }
         // 一个文件都没读到、又出了错：多半整张卡读不了（没给权限），整个报错。读到了一部分就照常出计划，
         // 读不出来的地方记在 scanProblems 里，确认框和导完都要提醒。
-        if files.isEmpty, let firstError { throw firstError }
+        if files.isEmpty, videoFiles.isEmpty, let firstError { throw firstError }
+
+        var videoPlan = VideoPlan()
+        videoPlan.included = includeVideos
+        // DCIM 以外的视频：只数（source 不是卡根、没有 DCIM 时 scanRoot 就是它自己，上面已经全看过了）。
+        if scanRoot != source {
+            for rootName in outsideVideoRoots {
+                let root = source.appendingPathComponent(rootName, isDirectory: true)
+                guard isDirectory(root) else { continue }
+                let walker = fm.enumerator(at: root, includingPropertiesForKeys: [.isRegularFileKey],
+                                           options: [], errorHandler: { url, _ in
+                                               let rel = relative(url)
+                                               if !problems.contains(rel) { problems.append(rel) }
+                                               return true
+                                           })
+                while let url = walker?.nextObject() as? URL {
+                    if cancel?.isSet == true { throw ImportError.cancelled }
+                    let name = url.lastPathComponent
+                    // SUB = 索尼的低码率代理，和 DCIM 里的 LRV 一样不算。
+                    if name.hasPrefix(".") || name.uppercased() == "SUB" {
+                        if url.hasDirectoryPath { walker?.skipDescendants() }
+                        continue
+                    }
+                    guard videoExtensions.contains(url.pathExtension.lowercased()),
+                          (try? url.resourceValues(forKeys: [.isRegularFileKey]))?.isRegularFile == true else { continue }
+                    videoPlan.outsideCount += 1
+                    if videoPlan.outsideExample == nil { videoPlan.outsideExample = relative(url) }
+                }
+            }
+        }
 
         // 目标文件夹现有的文件，按「第一个点之前」分桶，查某个名字有没有被占用。
         var destIndex: [String: [URL]] = [:]
@@ -466,7 +556,8 @@ enum CardImporter {
         if let contents = try? fm.contentsOfDirectory(at: destination, includingPropertiesForKeys: [.fileSizeKey]) {
             for url in contents where !url.lastPathComponent.hasPrefix(".") {
                 destIndex[firstDotKey(url.lastPathComponent), default: []].append(url)
-                existingInDest += 1
+                // 我们自己建的「视频」子文件夹不算「已有 N 个文件」。
+                if url.lastPathComponent != videoSubfolder { existingInDest += 1 }
             }
         }
         // 备份那边现有的文件（同样分桶）：选名字时两边都得空着（或者已经是这张）。
@@ -477,7 +568,7 @@ enum CardImporter {
             if let contents = try? fm.contentsOfDirectory(at: backup.destination, includingPropertiesForKeys: [.fileSizeKey]) {
                 for url in contents where !url.lastPathComponent.hasPrefix(".") {
                     index[firstDotKey(url.lastPathComponent), default: []].append(url)
-                    existingInBackup += 1
+                    if url.lastPathComponent != videoSubfolder { existingInBackup += 1 }
                 }
             }
             backupIndex = index
@@ -710,6 +801,110 @@ enum CardImporter {
             }
         }
 
+        // 视频：每个文件自己一条（不和同名的照片、别的视频配对），名字只和「视频」文件夹里的比。
+        let videoFolder = destination.appendingPathComponent(videoSubfolder, isDirectory: true)
+        let backupVideoFolder = backup?.destination.appendingPathComponent(videoSubfolder, isDirectory: true)
+        func fileIndex(_ folder: URL) -> [String: URL] {
+            // 是个替身就当里面没东西：别把它指到的别处的文件当成「已经有了」记进账本（导的时候 makeVideoFolder 会挡）。
+            guard videoFolderProblem(folder) == nil else { return [:] }
+            var index: [String: URL] = [:]
+            for url in (try? fm.contentsOfDirectory(at: folder, includingPropertiesForKeys: [.fileSizeKey])) ?? [] {
+                index[url.lastPathComponent.lowercased()] = url
+            }
+            return index
+        }
+        if includeVideos, !videoFiles.isEmpty { videoPlan.folderIssue = videoFolderProblem(videoFolder) }
+        let videoIndex = includeVideos ? fileIndex(videoFolder) : [:]
+        let backupVideoIndex = includeVideos ? backupVideoFolder.map(fileIndex) : nil
+        var plannedVideos: Set<String> = []
+        /// 「视频」里叫 原名 或 原名_N 的：这个视频可能早就用其中一个名字导进来了。
+        func sameNameVideos(_ stem: String, _ ext: String) -> [(key: String, value: URL)] {
+            let head = stem.lowercased(), tail = "." + ext.lowercased()
+            return videoIndex.filter { name, _ in
+                guard name.hasPrefix(head), name.hasSuffix(tail), name.count >= head.count + tail.count else { return false }
+                let middle = name.dropFirst(head.count).dropLast(tail.count)
+                return middle.isEmpty || (middle.first == "_" && middle.count > 1 && middle.dropFirst().allSatisfy(\.isNumber))
+            }.sorted { $0.key < $1.key }
+        }
+        for v in videoFiles.sorted(by: { $0.url.path < $1.url.path }) {
+            if cancel?.isSet == true { throw ImportError.cancelled }
+            if ledger.mightContain(name: v.name, size: v.size), let fp = try? fingerprintOf(v),
+               let entry = ledger.entry(for: Ledger.key(name: v.name, size: v.size, fingerprint: fp)) {
+                // 「以前导到了哪」说的是那一天的文件夹，不是里面的「视频」——「改成导进那个文件夹」选了它会变成 视频/视频。
+                var folder = URL(fileURLWithPath: entry.dest).deletingLastPathComponent()
+                if folder.lastPathComponent == videoSubfolder { folder = folder.deletingLastPathComponent() }
+                previousFolders[folder.path, default: 0] += 1
+                if !includeImported {
+                    videoPlan.skippedImported += 1
+                    continue
+                }
+            }
+            videoPlan.newCount += 1
+            videoPlan.newBytes += v.size
+            guard includeVideos else { continue }
+
+            let stem = v.url.deletingPathExtension().lastPathComponent
+            /// 备份里这个名字：true = 已经是这个视频；false = 空着；nil = 是别的文件。
+            func backupState(_ name: String) -> Bool? {
+                guard let other = backupVideoIndex?[name.lowercased()] else { return false }
+                return sameContent(v, other) ? true : nil
+            }
+            // 先看是不是已经在了（原名、原名_N 都看），再给它找新名字：以前因为备份里撞名改成 _2 的，换一块备份盘以后
+            // 原名两边都空着 —— 只从原名往后试的话，会把几十 GB 的视频再复制一份。
+            // inBackup 同上；nil 只会是主目标里已经有了、改不了名的。
+            var chosen: (name: String, present: Bool, inBackup: Bool?)?
+            if let there = sameNameVideos(stem, v.ext).first(where: {
+                !plannedVideos.contains($0.key) && sameContent(v, $0.value)
+            }) {
+                let name = there.value.lastPathComponent
+                chosen = (name, true, backupState(name))
+            }
+            var n = 1
+            while chosen == nil, n < 10_000 {
+                if cancel?.isSet == true { throw ImportError.cancelled }
+                let name = (n == 1 ? stem : "\(stem)_\(n)") + "." + v.ext
+                n += 1
+                // 在「视频」里有的都不是这个视频（上面比过了），名字不能用；备份里是别的文件也不行，换一个两边都空着的。
+                if plannedVideos.contains(name.lowercased()) || videoIndex[name.lowercased()] != nil { continue }
+                guard let inBackup = backupState(name) else { continue }
+                chosen = (name, false, inBackup)
+            }
+            if cancel?.isSet == true { throw ImportError.cancelled }
+            guard let chosen else { continue }
+            plannedVideos.insert(chosen.name.lowercased())
+            let target = videoFolder.appendingPathComponent(chosen.name)
+            if chosen.present {
+                videoPlan.skippedInDest += 1
+                if let fp = try? fingerprintOf(v) {
+                    videoPlan.alreadyThere.append((Ledger.key(name: v.name, size: v.size, fingerprint: fp), target.path))
+                }
+            } else {
+                videoPlan.copies.append(Copy(source: v.url, target: target, size: v.size, modified: v.modified,
+                                             created: v.created, originalName: v.name, shot: v.url.path, isVideo: true))
+                if chosen.name != v.name {
+                    videoPlan.renamed += 1
+                    if videoPlan.renamedExample == nil { videoPlan.renamedExample = chosen.name }
+                }
+            }
+            if let backupVideoFolder {
+                switch chosen.inBackup {
+                case true?: backupAlready += 1
+                case nil: backupConflicts += 1
+                case false?:
+                    backupBytes += v.size
+                    backupFiles += 1
+                    if chosen.present {
+                        backupFromPrimary.append(Copy(source: target,
+                                                      target: backupVideoFolder.appendingPathComponent(chosen.name),
+                                                      size: v.size, modified: v.modified, created: v.created,
+                                                      originalName: v.name, shot: v.url.path, isVideo: true))
+                    } else {
+                        backupAfter.insert(target.path)
+                    }
+                }
+            }
+        }
+
         let folders = previousFolders.sorted { $0.value > $1.value }.map(\.key)
         // 以前导到的那个文件夹不在：盘没插上（/Volumes/<名字> 没挂）和文件夹真没了，说法不一样。
         let previousMissing = folders.first.map { !isDirectory(URL(fileURLWithPath: $0)) } ?? false
@@ -727,7 +922,8 @@ enum CardImporter {
                     previousVolumeOffline: previousOffline,
                     skippedInDest: skippedInDest, renamedShots: renamedShots,
                     renamedWithPair: renamedWithPair, renamedExample: renamedExample,
-                    unconfirmedHalves: unconfirmedHalves, pairedShots: pairedShots, videoCount: videos,
+                    unconfirmedHalves: unconfirmedHalves, pairedShots: pairedShots,
+                    videoCount: videoFiles.count, videos: videoPlan,
                     otherCount: others.count, otherExamples: Array(others.prefix(3)),
                     scanProblems: problems,
                     includeImported: includeImported, existingInDest: existingInDest,
@@ -766,8 +962,11 @@ enum CardImporter {
         let start = Date()
         var outcome = Outcome()
         outcome.scanProblems = plan.scanProblems
-        outcome.plannedFiles = plan.copies.count
+        outcome.plannedFiles = plan.fileCount
         outcome.destination = plan.destination
+        outcome.videosLeftOut = plan.videos.leftOut
+        outcome.videosOutside = plan.videos.outsideCount
+        outcome.videosOutsideExample = plan.videos.outsideExample
         func finish() -> Outcome {
             var done = outcome
             done.elapsed = Date().timeIntervalSince(start)
@@ -810,7 +1009,7 @@ enum CardImporter {
         // 「目标里已经有、备份里缺」，接着补；先记了的话下次整张按「导入过」跳过，备份永远缺它（审查发现）。
         let repairPaths = Set(plan.backup?.fromPrimary.map(\.source.path) ?? [])
         var repairKeys: [String: String] = [:]      // 主目标里的路径 → 账本 key
-        for (key, path) in plan.alreadyThere {
+        for (key, path) in plan.alreadyThere + plan.videos.alreadyThere {
             if repairPaths.contains(path) { repairKeys[path] = key } else { ledger.record(key, dest: path) }
         }
 
@@ -823,6 +1022,13 @@ enum CardImporter {
                 shots.append([copy])
             }
         }
+        // 照片全部在前、视频在后（视频动辄几十 GB：半路停了，照片已经都在了）。一个视频一条。
+        shots += plan.videos.copies.map { [$0] }
+        // 「视频」子文件夹：轮到第一个视频才建。建不了、被一个文件 / 替身占着 → 只有视频不导，照片照常。
+        var videoStop: String?
+        var videoFolderReady = false
+        var backupVideoStop: String?
+        var backupVideoFolderReady = false
 
         var bytesDone: Int64 = 0
         var filesDone = 0
@@ -849,10 +1055,22 @@ enum CardImporter {
                 backupStop = "备份盘找不到了，被拔掉了？"
                 return true
             }
+            let folder = copy.folder(in: backup.destination)
+            if copy.isVideo {
+                if !backupVideoFolderReady {
+                    backupVideoFolderReady = true
+                    backupVideoStop = makeVideoFolder(folder)
+                }
+                if let why = backupVideoStop {
+                    outcome.backupFailed.append(Failure(name: copy.originalName,
+                                                        reason: why.replacingOccurrences(of: "目标", with: "备份")))
+                    return true
+                }
+            }
             backupAttempts += 1
             do {
                 if let fault = backupFault?(backupAttempts) { throw fault }
-                _ = try copyOne(copy, into: backup.destination, cancel: cancel) { delta in
+                _ = try copyOne(copy, into: folder, cancel: cancel) { delta in
                     bytesDone += delta
                     let now = Date()
                     if now.timeIntervalSince(lastReport) >= progressInterval {
@@ -889,11 +1107,25 @@ enum CardImporter {
 
         progress(0, 0)
         shotLoop: for members in shots {
+            let isVideo = members.first?.isVideo == true
+            if isVideo { outcome.photosDone = true }
             if cancel.isSet { outcome.cancelled = true; break }
             // 卡被拔了：后面每个都会失败，别刷出几百条错误。
             if !fm.fileExists(atPath: plan.source.path) {
                 outcome.aborted = "存储卡「\(plan.sourceName)」不见了（被拔掉了？）"
                 break
+            }
+            if isVideo {
+                if !videoFolderReady {
+                    videoFolderReady = true
+                    videoStop = makeVideoFolder(plan.destination.appendingPathComponent(videoSubfolder, isDirectory: true))
+                }
+                if let why = videoStop {
+                    for m in members { outcome.failed.append(Failure(name: m.originalName, reason: why)) }
+                    filesDone += members.count
+                    progress(filesDone, bytesDone)
+                    continue
+                }
             }
             // 计划之后目标里冒出了同名文件（同一个文件夹刚导过另一张卡、别的程序写进来）：整张不导，
             // 也不覆盖 —— 只跳冲突的那一个会把 RAW 和 JPG 拆到两张不同的照片下（审查发现）。
@@ -908,7 +1140,7 @@ enum CardImporter {
             for copy in members {
                 if cancel.isSet { outcome.cancelled = true; break shotLoop }
                 do {
-                    let key = try copyOne(copy, into: plan.destination, cancel: cancel) { delta in
+                    let key = try copyOne(copy, into: copy.folder(in: plan.destination), cancel: cancel) { delta in
                         bytesDone += delta
                         let now = Date()
                         if now.timeIntervalSince(lastReport) >= progressInterval {
@@ -918,14 +1150,19 @@ enum CardImporter {
                     }
                     outcome.copiedFiles += 1
                     outcome.copiedBytes += copy.size
-                    copiedShots.insert(copy.shot)
+                    if copy.isVideo { outcome.copiedVideos += 1 } else { copiedShots.insert(copy.shot) }
+                    if copy.isVideo, copy.target.lastPathComponent != copy.originalName {
+                        outcome.renamedVideos += 1
+                        if outcome.renamedVideoExample == nil { outcome.renamedVideoExample = copy.target.lastPathComponent }
+                    }
                     readFailures = 0
                     writeFailures = 0
                     if let backup = plan.backup, backup.afterPrimary.contains(copy.target.path) {
                         let second = Copy(source: copy.target,
-                                          target: backup.destination.appendingPathComponent(copy.target.lastPathComponent),
+                                          target: copy.folder(in: backup.destination)
+                                              .appendingPathComponent(copy.target.lastPathComponent),
                                           size: copy.size, modified: copy.modified, created: copy.created,
-                                          originalName: copy.originalName, shot: copy.shot)
+                                          originalName: copy.originalName, shot: copy.shot, isVideo: copy.isVideo)
                         if !backupOne(second) {
                             // 取消落在这个文件的备份上：主目标那份好好的，第二份没写成 —— 不记账本。下次插卡导进同一个
                             // 文件夹时它算「目标里已经有」，只从主目标补备份（记了的话整张按「导入过」跳过，备份永远缺它）。
@@ -976,6 +1213,7 @@ enum CardImporter {
                 progress(filesDone, bytesDone)
             }
         }
+        if !outcome.cancelled && outcome.aborted == nil { outcome.photosDone = true }
         // 主目标里早就有、备份里还没有的：从主目标那份补到备份（不读卡）。
         if !outcome.cancelled, let backup = plan.backup {
             for copy in backup.fromPrimary {
@@ -1043,6 +1281,26 @@ enum CardImporter {
             return "建不了备份文件夹 \(displayPath(backup.destination))：\(describe(error))，没备份"
         }
         return nil
+    }
+
+    /// 「视频」这个名字上有东西、却不是真的文件夹（文件、替身）：说不通的原因。用 lstat：替身可能指到别处（甚至卡上），
+    /// 跟着它走就写出目标文件夹了。
+    private static func videoFolderProblem(_ folder: URL) -> String? {
+        var st = stat()
+        guard lstat(folder.path, &st) == 0, (st.st_mode & S_IFMT) != S_IFDIR else { return nil }
+        return "目标里的「\(videoSubfolder)」不是文件夹（是个文件或替身），视频放不进去"
+    }
+
+    /// 建「视频」子文件夹（只建这一层，上一级一定已经在了）。已经有了就用它；不行就返回原因。
+    private static func makeVideoFolder(_ folder: URL) -> String? {
+        if let problem = videoFolderProblem(folder) { return problem }
+        if isDirectory(folder) { return nil }
+        do {
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
+        } catch {
+            return "目标里建不了「\(videoSubfolder)」文件夹：\(describe(error))"
+        }
+        return videoFolderProblem(folder)
     }
 
     /// 复制一个文件：.part → 校验 → 不覆盖地改名。返回账本 key（复制成功但读不回指纹就是 nil：
@@ -1117,7 +1375,14 @@ enum CardImporter {
         let onDisk = (try? fm.attributesOfItem(atPath: part.path)[.size] as? NSNumber)?.int64Value ?? -1
         guard written == copy.size, onDisk == copy.size else { throw ImportError.sizeMismatch(name) }
         let reread: SHA256.Digest
-        do { reread = try sha256(of: part) } catch { throw ImportError.writeFailed(name, describe(error)) }
+        // 重读校验也看取消旗：几十 GB 的视频要读上好一会儿，别让「取消」、⌘Q 干等。
+        do {
+            reread = try sha256(of: part, cancel: cancel)
+        } catch ImportError.cancelled {
+            throw ImportError.cancelled
+        } catch {
+            throw ImportError.writeFailed(name, describe(error))
+        }
         guard reread == hasher.finalize() else { throw ImportError.verifyFailed(name) }
 
         // 时间戳跟原片一样：访达按日期排、分析的增量复用（大小 + 修改时间）都靠它。改的是目标里的 .part。
@@ -1305,13 +1570,32 @@ enum CardImporter {
 }
 
 extension CardImporter.Plan {
-    /// 「312 张 · 624 个文件（RAW 312 · 其他 312）· 18.4 GB」
+    /// 「312 张 · 624 个文件（RAW 312 · 其他 312）· 18.4 GB」—— 只说照片。
     var summaryLine: String {
         let files = copies.count
         let raw = rawCount
         let breakdown = raw == 0 || raw == files ? "" : "（RAW \(raw) · 其他 \(files - raw)）"
         let fileText = files == shotCount ? "" : " · \(files) 个文件\(breakdown)"
-        return "\(shotCount) 张\(fileText) · \(BatchStore.sizeText(totalBytes))"
+        return "\(shotCount) 张\(fileText) · \(BatchStore.sizeText(photoBytes))"
+    }
+
+    /// 按钮上的「312 张」「312 张 + 8 个视频」「8 个视频」。
+    var countText: String {
+        let clips = videos.copies.count
+        if clips == 0 { return "\(shotCount) 张" }
+        return shotCount == 0 ? "\(clips) 个视频" : "\(shotCount) 张 + \(clips) 个视频"
+    }
+
+    /// 视频放不下、光照片放得下（关掉「视频也导入」就能导）。
+    var photosAloneFit: Bool {
+        guard !copies.isEmpty, !videos.copies.isEmpty, !primaryEnoughSpace, let free = freeBytes else { return false }
+        let copiesOnDisk: Int64 = backup?.sameVolume == true ? 2 : 1
+        return free >= photoBytes * copiesOnDisk + CardImporter.spaceMargin
+    }
+
+    /// 「DCIM 以外还有 2 个视频不会导入（如 PRIVATE/M4ROOT/CLIP/C0001.MP4）」
+    var outsideVideosText: String? {
+        CardImporter.outsideVideosText(videos.outsideCount, videos.outsideExample)
     }
 
     /// 「卡上有 2 处读不出来：DCIM/101CANON、DCIM/102CANON」
@@ -1328,7 +1612,21 @@ extension CardImporter.Plan {
     }
 }
 
+extension CardImporter {
+    static func outsideVideosText(_ count: Int, _ example: String?) -> String? {
+        guard count > 0 else { return nil }
+        let shown = example.map { "（如 \($0)）" } ?? ""
+        return "DCIM 以外还有 \(count) 个视频不会导入\(shown)"
+    }
+}
+
 extension CardImporter.Outcome {
+    /// 「12 张」「12 张、3 个视频」「3 个视频」。
+    var countText: String {
+        if copiedVideos == 0 { return "\(copiedShots) 张" }
+        return copiedShots == 0 ? "\(copiedVideos) 个视频" : "\(copiedShots) 张、\(copiedVideos) 个视频"
+    }
+
     /// 没导进来的文件数：计划的减去导进来的（中途停下时后面没试的也算）。
     var missingFiles: Int { max(plannedFiles - copiedFiles, failed.count) }
 
@@ -1349,7 +1647,7 @@ extension CardImporter.Outcome {
             lines.append("备份没写全：\(backupMissingFiles) 个文件没备份到 \(place)（\(why)）")
         }
         if backupConflicts > 0 {
-            lines.append("\(backupConflicts) 张备份里同名的是别的文件，没法备份（在 \(place)）")
+            lines.append("\(backupConflicts) 个（照片按张、视频按个）备份里同名的是别的文件，没法备份（在 \(place)）")
         }
         return lines.joined(separator: "；")
     }
@@ -1357,15 +1655,22 @@ extension CardImporter.Outcome {
     var summary: String {
         var text: String
         if cancelled {
-            text = "已取消导入：导进来 \(copiedShots) 张，存储卡上的照片没动，下次插卡会接着导剩下的"
+            text = "已取消导入：导进来 \(countText)，存储卡上的照片没动，下次插卡会接着导剩下的"
+            // 停在视频上：照片都在了，说清楚在哪（取消以后不自动打开）。
+            if photosDone, copiedShots > 0, let destination {
+                text += "（照片已经全部导完，在 \(CardImporter.displayPath(destination))）"
+            }
         } else if let aborted {
-            text = "导入中断：\(aborted)（已导进来 \(copiedShots) 张）"
+            text = "导入中断：\(aborted)（已导进来 \(countText)）"
         } else {
-            text = "导入完成：\(copiedShots) 张 · \(BatchStore.sizeText(copiedBytes)) · 用时 \(Self.durationText(elapsed))"
+            text = "导入完成：\(countText) · \(BatchStore.sizeText(copiedBytes)) · 用时 \(Self.durationText(elapsed))"
         }
         if !cancelled && missingFiles > 0 { text += " · \(missingFiles) 个文件没导进来" }
         if !scanProblems.isEmpty { text += " · 卡上有 \(scanProblems.count) 处读不出来" }
         if let renamedText { text += " · " + renamedText }
+        if let renamedVideosText { text += " · " + renamedVideosText }
+        if videosLeftOut > 0 { text += " · \(videosLeftOut) 个视频没导（「视频也导入」关着）" }
+        if let outside = CardImporter.outsideVideosText(videosOutside, nil) { text += " · " + outside }
         if let dest = backupDestination, !cancelled {
             if backupIncomplete {
                 text += " · 备份没做完" + (backupAborted.map { "（\($0)）" } ?? "（\(backupMissingFiles) 个文件没备份）")
@@ -1381,6 +1686,13 @@ extension CardImporter.Outcome {
         guard renamedShots > 0 else { return nil }
         let example = renamedExample.map { "（如 \($0)）" } ?? ""
         return "\(renamedShots) 张和目标里别的照片重名，改名导入了\(example)"
+    }
+
+    /// 「2 个视频和「视频」里别的文件重名，改名导入了（如 C0001_2.MP4）」
+    var renamedVideosText: String? {
+        guard renamedVideos > 0 else { return nil }
+        let example = renamedVideoExample.map { "（如 \($0)）" } ?? ""
+        return "\(renamedVideos) 个视频和「\(CardImporter.videoSubfolder)」里别的文件重名，改名导入了\(example)"
     }
 
     /// 要用户记住的那句（BatchStore.importNotice）：有文件没导进来、卡上有读不出来的地方、中途停了。
@@ -1403,10 +1715,15 @@ extension CardImporter.Outcome {
         let backupHint = !cancelled ? backupProblemText : nil
         if let backupHint { parts.append(backupHint) }
         // 改了名不是「先别格式化」的理由（照片都好好导进来了），只照实说一句。
-        let info = [renamedText].compactMap { $0 }
+        let info = [renamedText, renamedVideosText].compactMap { $0 }
+        // DCIM 以外的视频：再插一次也不会导，不能混进下面「再插一次会只补没导的」那句，单独说。取消了也要说。
+        let outside = CardImporter.outsideVideosText(videosOutside, videosOutsideExample)
+            .map { $0 + "，先别格式化，自己从卡上拷出来" }
         if parts.isEmpty {
-            guard !info.isEmpty else { return nil }
-            return "存储卡「\(card)」：" + info.joined(separator: "；")
+            var lines: [String] = info
+            if let outside { lines.append(outside) }
+            guard !lines.isEmpty else { return nil }
+            return "存储卡「\(card)」：" + lines.joined(separator: "；")
         }
         var tail = " —— 先别格式化存储卡，再插一次会只补没导的"
         if backupHint != nil {
@@ -1414,7 +1731,10 @@ extension CardImporter.Outcome {
             tail += "（补备份：再插这张卡、勾「以前导入过的也再导一遍」，导进同一个文件夹\(place) —— 换了一天就在" +
                 "「更改 › 这次导进一个已有的文件夹…」里选它；已经导进去的不会重复复制，只补备份）"
         }
-        return "存储卡「\(card)」：" + (parts + info).joined(separator: "；") + tail
+        let body: String = (parts + info).joined(separator: "；")
+        var text: String = "存储卡「\(card)」：" + body + tail
+        if let outside { text += "。另外" + outside }
+        return text
     }
 
     static func durationText(_ t: TimeInterval) -> String {
@@ -1464,7 +1784,8 @@ extension BatchStore {
                                                                          appending: false, issue: nil)
                                                  },
                                                  ledger: CardImporter.Ledger.load(from: ledgerURL),
-                                                 includeImported: plan.includeImported, cancel: flag)
+                                                 includeImported: plan.includeImported,
+                                                 includeVideos: plan.videos.included, cancel: flag)
                 // 卷身份按确认那一刻的比（排队时盘被拔、原路径上留下空文件夹的话，现在重算出来的就是系统盘）。
                 made.mustExistVolume = plan.mustExistVolume
                 made.backup?.mustExistVolume = plan.backup?.mustExistVolume
@@ -1489,7 +1810,7 @@ extension BatchStore {
             }
             // 有备份时字节连备份一起算（进度条走到头 = 两份都写完）。
             let total = max(fresh.totalBytes + (fresh.backup?.totalBytes ?? 0), 1)
-            let fileCount = fresh.copies.count
+            let fileCount = fresh.fileCount
             let outcome = CardImporter.execute(fresh, ledgerURL: ledgerURL, cancel: flag) { files, bytes in
                 Task { @MainActor [weak self] in
                     guard let self, live.on else { return }
@@ -1512,10 +1833,15 @@ extension BatchStore {
                 self.progressFraction = nil
                 self.progressText = outcome.summary
                 if let notice = outcome.notice(card: card) { self.addImportNotice(notice) }
-                if !outcome.cancelled, outcome.aborted == nil,
-                   outcome.copiedFiles > 0 || !fresh.alreadyThere.isEmpty {
+                // 有照片才打开、分析（只导了视频的，打开是个没有照片的场次）。照片都导完、停在视频上的也打开。
+                let hasPhotos = outcome.copiedShots > 0 || !fresh.alreadyThere.isEmpty
+                if !outcome.cancelled, outcome.aborted == nil || outcome.photosDone, hasPhotos {
                     self.recordFinishedImport(CardImporter.FinishedImport(folder: fresh.destination, analyze: analyzeAfter,
                                                                           shots: outcome.copiedShots))
+                } else if !outcome.cancelled, !hasPhotos, outcome.copiedVideos > 0 {
+                    let folder = fresh.destination.appendingPathComponent(CardImporter.videoSubfolder)
+                    self.addImportNotice("存储卡「\(card)」：\(outcome.copiedVideos) 个视频导到了 " +
+                                         "\(CardImporter.displayPath(folder))（这次没有新照片，不用打开、分析）")
                 }
                 self.importCompletions += 1
             }
@@ -1607,6 +1933,7 @@ private final class ImportLiveBox: @unchecked Sendable {
 ///   （--dest 也可以换成 --dest-root <根目录> / --into-existing <已有文件夹> / --use-saved-settings，
 ///    配 --save-settings 把 --dest-root 记进数据目录 —— 走界面那套「导到哪」，见 CardImportDestinations.swift）
 ///   [--backup <备份根目录>] [--backup-full-at N] [--unplug-backup-after N]（第二份备份；后两个是测试备份盘满、被拔）
+///   [--no-videos]（「视频也导入」关着；不给就按设置，默认开）
 /// 账本在 LABELGUI_DATA_DIR 里；必须给 --dest —— 测试不往真的「图片」文件夹里写。
 /// --cancel-after N：复制完 N 个文件就取消；--cancel-at-bytes B：复制到第 B 字节（文件中间）就取消
 /// —— 验证 .part 清干净、账本只记了导完的。--plant-after-plan：计划做完、复制之前往目标里放一个同名文件
@@ -1634,6 +1961,7 @@ enum CardImportCLI {
             settings.backup = CardImporter.savedFolder(for: URL(fileURLWithPath: backupRoot))
             settings.backupEnabled = true
         }
+        if args.contains("--no-videos") { settings.importVideos = false }
         if args.contains("--save-settings") { settings.save(to: appDataDir) }
         let target: CardImporter.Target
         if let destPath = option("--dest") {
@@ -1665,7 +1993,7 @@ enum CardImportCLI {
             plan = try CardImporter.plan(source: card, destination: dest, mustExist: target.mustExist,
                                          backup: backupTarget,
                                          ledger: CardImporter.Ledger.load(from: ledgerURL),
-                                         includeImported: args.contains("--reimport"))
+                                         includeImported: args.contains("--reimport"), includeVideos: settings.videosOn)
         } catch {
             print("读卡失败: \(CardImporter.describe(error))")
             exit(1)
@@ -1673,6 +2001,10 @@ enum CardImportCLI {
         print(describe(plan))
         for copy in plan.copies {
             print("  \(copy.source.pathComponents.suffix(3).joined(separator: "/")) → \(copy.target.lastPathComponent)")
+        }
+        for copy in plan.videos.copies {
+            print("  \(copy.source.pathComponents.suffix(3).joined(separator: "/")) → " +
+                  copy.target.pathComponents.suffix(2).joined(separator: "/"))
         }
         if args.contains("--plan-only") { exit(0) }
 
@@ -1775,6 +2107,17 @@ enum CardImportCLI {
                      (plan.previousFolders.isEmpty ? "" : " · 以前导到 \(plan.previousFolders.map { URL(fileURLWithPath: $0).lastPathComponent }.joined(separator: "、"))") +
                      (plan.previousFolderGone ? "（那个文件夹已经不在了）" : "") +
                      (plan.previousVolumeOffline.map { "（那块盘「\($0)」没插上）" } ?? ""))
+        let videos = plan.videos
+        if plan.videoCount > 0 {
+            let what = videos.included ? "要导入 \(videos.copies.count) 个 · \(BatchStore.sizeText(videos.bytes))"
+                : "不导入（关着），没导过的 \(videos.newCount) 个"
+            var line: String = "视频：\(what) · 以前导入过 \(videos.skippedImported) 个"
+            line += " · 已有 \(videos.skippedInDest) 个 · 改名 \(videos.renamed) 个"
+            if let issue = videos.folderIssue { line += " · " + issue }
+            lines.append(line)
+        }
+        if let outside = plan.outsideVideosText { lines.append("卡上其他地方：\(outside)") }
+        if plan.photosAloneFit { lines.append("光照片放得下，视频放不下") }
         if plan.pairedShots > 0 || plan.unconfirmedHalves > 0 {
             lines.append("RAW/JPG 配对：补成一对 \(plan.pairedShots) 张 · 认不准没配 \(plan.unconfirmedHalves) 张")
         }

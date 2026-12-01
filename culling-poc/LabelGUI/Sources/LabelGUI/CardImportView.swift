@@ -134,11 +134,12 @@ final class CardImportCenter: ObservableObject {
             let plan = try? CardImporter.plan(source: volume.root, destination: target.destination,
                                               mustExist: target.mustExist, backup: backup?.issue == nil ? backup : nil,
                                               ledger: CardImporter.Ledger.load(from: ledgerURL),
-                                              includeImported: false, cancel: flag)
+                                              includeImported: false, includeVideos: settings.videosOn,
+                                              cancel: flag)
             await MainActor.run { [weak self] in
                 guard let self else { return }
                 self.launchScans[volume.root.path] = nil
-                guard let plan, !flag.isSet, !plan.copies.isEmpty, !Self.wasDismissed(volume, plan) else { return }
+                guard let plan, !flag.isSet, plan.hasNew, !Self.wasDismissed(volume, plan) else { return }
                 // 导入位置 / 备份位置说不通（外接盘没插上）：照样问，框里重读一遍、把原因说清楚。
                 let clear = target.issue == nil && backup?.issue == nil
                 self.enqueue(volume, plan: clear ? plan : nil)
@@ -203,7 +204,8 @@ final class CardImportCenter: ObservableObject {
                 try CardImporter.plan(source: volume.root, destination: target.destination, mustExist: target.mustExist,
                                       backup: backup,
                                       ledger: CardImporter.Ledger.load(from: ledgerURL),
-                                      includeImported: includeImported, cancel: flag) { note in
+                                      includeImported: includeImported, includeVideos: settings.videosOn,
+                                      cancel: flag) { note in
                     Task { @MainActor [weak self] in
                         guard let self, token == self.planToken, self.offer?.volume == volume else { return }
                         self.offer?.planningNote = note
@@ -273,6 +275,13 @@ final class CardImportCenter: ObservableObject {
         replan(includeImported: offer?.includeImported ?? false)
     }
 
+    /// 「视频也导入」开关：记住，重新出计划（空间、个数都跟着变）。
+    func setImportVideos(_ on: Bool) {
+        settings.importVideos = on
+        settings.save(to: appDataDir)
+        replan(includeImported: offer?.includeImported ?? false)
+    }
+
     /// 「换个备份位置…」：选第二块盘上的文件夹（记住；在它里面建和导入位置同名的文件夹）。
     func chooseBackupRoot() {
         let start = settings.backup.map { URL(fileURLWithPath: $0.path) } ?? URL(fileURLWithPath: "/Volumes")
@@ -319,7 +328,7 @@ final class CardImportCenter: ObservableObject {
     /// 「不导入」/「好」。卡上有读不出来的地方就不记「不导入」：那次看到的不全，下次启动还要问。
     func dismiss() {
         planCancel?.set()
-        if let offer, let plan = offer.plan, !plan.copies.isEmpty, plan.scanProblems.isEmpty {
+        if let offer, let plan = offer.plan, plan.hasNew, plan.scanProblems.isEmpty {
             Self.rememberDismissed(offer.volume, plan)
         }
         offer = nil
@@ -391,10 +400,10 @@ final class CardImportCenter: ObservableObject {
         return "读不了这张卡：\(CardImporter.describe(error))"
     }
 
-    // 「不导入」的记忆：卡的 UUID（没有就用卷名）+ 这批新照片的个数和大小。
+    // 「不导入」的记忆：卡的 UUID（没有就用卷名）+ 这批新照片、新视频的个数和大小。
 
     private static func dismissSignature(_ volume: CardImporter.Volume, _ plan: CardImporter.Plan) -> String {
-        "\(volume.uuid ?? volume.name)|\(plan.copies.count)|\(plan.totalBytes)"
+        "\(volume.uuid ?? volume.name)|\(plan.fileCount)|\(plan.totalBytes)"
     }
 
     // 记在视图设置里（AppRuntime.viewDefaults）：界面就是 UserDefaults.standard；无头（--card-ui --events 点「不导入」）只落临时的那份。
@@ -450,10 +459,14 @@ struct CardImportSheet: View {
         if offer.targetIssue != nil { return "导入位置找不到" }
         if offer.backupIssue != nil { return "备份位置找不到" }
         guard let plan = offer.plan else { return "正在读取存储卡…" }
-        if !plan.copies.isEmpty { return "要把照片导入到这台电脑吗？" }
-        if let backup = plan.backup, backup.fileCount > 0 { return "照片都导进来了，备份里还缺 \(backup.fileCount) 个文件" }
-        if plan.cardFiles == 0 { return "卡上没有照片" }
-        return plan.skippedImported > 0 ? "这张卡上的照片都导入过了" : "这些照片目标文件夹里都已经有了"
+        if plan.hasNew {
+            if plan.videos.copies.isEmpty { return "要把照片导入到这台电脑吗？" }
+            return plan.copies.isEmpty ? "要把视频导入到这台电脑吗？" : "要把照片和视频导入到这台电脑吗？"
+        }
+        if let backup = plan.backup, backup.fileCount > 0 { return "都导进来了，备份里还缺 \(backup.fileCount) 个文件" }
+        if plan.cardFiles == 0 && plan.videoCount == 0 { return "卡上没有照片和视频" }
+        if plan.videos.leftOut > 0 { return plan.cardFiles == 0 ? "卡上只有视频，现在不导视频" : "没有新照片，现在不导视频" }
+        return hasImported(plan) ? "这张卡上的都导入过了" : "这些目标文件夹里都已经有了"
     }
 
     @ViewBuilder
@@ -468,18 +481,21 @@ struct CardImportSheet: View {
             backupIssueView(issue)
         } else if let plan = offer.plan {
             VStack(alignment: .leading, spacing: 10) {
-                if !plan.copies.isEmpty {
+                if plan.hasNew {
                     VStack(alignment: .leading, spacing: 2) {
-                        Text("\(plan.shotCount) 张新照片").font(.system(size: 22, weight: .semibold)).monospacedDigit()
-                        Text(fileLine(plan)).font(.callout).foregroundStyle(AppPalette.secondary).monospacedDigit()
+                        Text(bigCount(plan)).font(.system(size: 22, weight: .semibold)).monospacedDigit()
+                        if !plan.copies.isEmpty {
+                            Text(fileLine(plan)).font(.callout).foregroundStyle(AppPalette.secondary).monospacedDigit()
+                        }
                     }
+                    if !plan.videos.copies.isEmpty { row("video", videoLine(plan)) }
                     HStack(alignment: .firstTextBaseline, spacing: 8) {
                         row("folder", destinationText(offer, plan))
                         Spacer(minLength: 4)
                         destinationMenu(offer)
                     }
                 }
-                if let backup = plan.backup, !plan.copies.isEmpty || backup.fileCount > 0 {
+                if let backup = plan.backup, plan.hasNew || backup.fileCount > 0 {
                     HStack(alignment: .firstTextBaseline, spacing: 8) {
                         row("externaldrive", backupText(backup))
                         Spacer(minLength: 4)
@@ -488,14 +504,14 @@ struct CardImportSheet: View {
                 }
                 notes(plan)
                 if let backup = plan.backup, backup.conflicts > 0 {
-                    row("exclamationmark.triangle", "\(backup.conflicts) 张备份里同名的是别的文件，这几张没法备份（主目标里有）")
+                    row("exclamationmark.triangle", "\(backup.conflicts) 个（照片按张、视频按个）备份里同名的是别的文件，没法备份（主目标里有）")
                 }
                 if !plan.backupEnoughSpace, let backup = plan.backup {
                     Label(backupSpaceText(backup), systemImage: "externaldrive.badge.exclamationmark")
                         .foregroundStyle(AppPalette.reject)
                         .fixedSize(horizontal: false, vertical: true)
                 }
-                if !plan.copies.isEmpty && !plan.primaryEnoughSpace {
+                if plan.hasNew && !plan.primaryEnoughSpace {
                     HStack(alignment: .firstTextBaseline, spacing: 8) {
                         Label(spaceText(plan), systemImage: "externaldrive.badge.exclamationmark")
                             .foregroundStyle(AppPalette.reject)
@@ -510,7 +526,7 @@ struct CardImportSheet: View {
         } else {
             HStack(spacing: 10) {
                 ProgressView().controlSize(.small)
-                Text(offer.planningNote ?? "数照片、和以前导入过的比对…").foregroundStyle(AppPalette.secondary)
+                Text(offer.planningNote ?? "数照片和视频、和以前导入过的比对…").foregroundStyle(AppPalette.secondary)
             }
             .frame(maxWidth: .infinity, alignment: .leading)
             .padding(.vertical, 8)
@@ -536,7 +552,20 @@ struct CardImportSheet: View {
         let need = BatchStore.sizeText(bytes)
         let free = BatchStore.sizeText(plan.freeBytes ?? 0)
         let what = alsoBackup ? "（连同同一块盘上的备份）" : ""
-        return "空间不够：要 \(need)\(what)，这块盘只剩 \(free)（还得留 1 GB 余量）"
+        let hint = plan.photosAloneFit ? "。光照片放得下：关掉下面的「视频也导入」就能导" : ""
+        return "空间不够：要 \(need)\(what)，这块盘只剩 \(free)（还得留 1 GB 余量）\(hint)"
+    }
+
+    private func bigCount(_ plan: CardImporter.Plan) -> String {
+        plan.copies.isEmpty ? "\(plan.videos.copies.count) 个新视频" : "\(plan.shotCount) 张新照片"
+    }
+
+    /// 「8 个视频 · 24 GB，放进里面的「视频」子文件夹」
+    private func videoLine(_ plan: CardImporter.Plan) -> String {
+        let size = BatchStore.sizeText(plan.videos.bytes)
+        let place = "放进里面的「\(CardImporter.videoSubfolder)」子文件夹"
+        if plan.copies.isEmpty { return size + "，" + place }
+        return "\(plan.videos.copies.count) 个视频 · \(size)，" + place
     }
 
     /// 「另备份一份到 T7 › 备份 › 20261104（12 个文件，补备份 2 个）」
@@ -629,12 +658,12 @@ struct CardImportSheet: View {
     }
 
     private func importTitle(_ plan: CardImporter.Plan?) -> String {
-        let count = plan?.shotCount ?? 0
-        // 只是补备份（照片都在导入位置里了）。
-        if count == 0, let files = plan?.backup?.fileCount, files > 0 { return "补备份 \(files) 个文件" }
-        if queuesBehind { return "排队导入 \(count) 张" }
-        if stopsAnalysis { return "停下分析并导入 \(count) 张" }
-        return "导入 \(count) 张"
+        // 只是补备份（照片、视频都在导入位置里了）。
+        if let plan, !plan.hasNew, let files = plan.backup?.fileCount, files > 0 { return "补备份 \(files) 个文件" }
+        let count = plan?.countText ?? "0 张"
+        if queuesBehind { return "排队导入 \(count)" }
+        if stopsAnalysis { return "停下分析并导入 \(count)" }
+        return "导入 \(count)"
     }
 
     private func fileLine(_ plan: CardImporter.Plan) -> String {
@@ -643,7 +672,7 @@ struct CardImportSheet: View {
         var parts: [String] = []
         if files != plan.shotCount { parts.append("\(files) 个文件") }
         if raw > 0 && raw < files { parts.append("RAW \(raw) · JPG 等 \(files - raw)") } else if raw == files { parts.append("全是 RAW") }
-        parts.append(BatchStore.sizeText(plan.totalBytes))
+        parts.append(BatchStore.sizeText(plan.photoBytes))
         return parts.joined(separator: " · ")
     }
 
@@ -658,8 +687,20 @@ struct CardImportSheet: View {
             }
             .font(.callout)
         }
-        if plan.skippedImported > 0 {
-            row("checkmark.circle", "\(plan.skippedImported) 张以前导入过" + previousText(plan) + "，这次跳过")
+        // DCIM 以外的视频不导：和读不出来的一样用橙色放前面 —— 看着像全导进来了，一格式化就没了。
+        if let outside = plan.outsideVideosText {
+            Label {
+                Text(outside + "。格式化之前自己从卡上拷出来").fixedSize(horizontal: false, vertical: true)
+            } icon: {
+                Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(AppPalette.warning)
+            }
+            .font(.callout)
+        }
+        if let issue = plan.videos.folderIssue {
+            row("exclamationmark.triangle", issue + "。把它改个名或挪走再导，不然只有照片导得进去")
+        }
+        if hasImported(plan) {
+            row("checkmark.circle", skippedText(plan))
         }
         // 勾了重导、以前导到的文件夹还在、却不是这次的目标：照着「补备份」的提醒来的话，这样会整张再导一份。
         if let elsewhere = plan.reimportElsewhere {
@@ -681,12 +722,43 @@ struct CardImportSheet: View {
             // 别用 textformat.abc：中文系统下这个符号画成「甲乙丙」。
             row("pencil", renamedText(plan))
         }
-        if plan.videoCount > 0 {
-            row("video.slash", "卡上还有 \(plan.videoCount) 个视频，不导入（只导照片）")
+        if plan.videos.skippedInDest > 0 {
+            row("equal.circle", "\(plan.videos.skippedInDest) 个视频「\(CardImporter.videoSubfolder)」里已经有一模一样的，不再复制")
+        }
+        if plan.videos.renamed > 0 {
+            row("pencil", renamedVideosText(plan))
+        }
+        if plan.videos.leftOut > 0 {
+            row("video.slash", "\(plan.videos.leftOut) 个视频这次不导入（下面的「视频也导入」关着），格式化之前记得自己拷")
         }
         if let other = plan.otherFilesText {
             row("doc.questionmark", "卡上还有 " + other)
         }
+    }
+
+    private func hasImported(_ plan: CardImporter.Plan) -> Bool {
+        plan.skippedImported > 0 || plan.videos.skippedImported > 0
+    }
+
+    /// 「12 张、3 个视频以前导入过（在 图片 › 20261001），这次跳过」
+    private func skippedText(_ plan: CardImporter.Plan) -> String {
+        var counts: [String] = []
+        if plan.skippedImported > 0 { counts.append("\(plan.skippedImported) 张") }
+        if plan.videos.skippedImported > 0 { counts.append("\(plan.videos.skippedImported) 个视频") }
+        let what: String = counts.joined(separator: "、")
+        let place: String = previousText(plan)
+        return "\(what)以前导入过\(place)，这次跳过"
+    }
+
+    private func renamedVideosText(_ plan: CardImporter.Plan) -> String {
+        let example = plan.videos.renamedExample ?? "C0001_2.MP4"
+        return "\(plan.videos.renamed) 个视频和「\(CardImporter.videoSubfolder)」里别的文件重名，改名导入（如 \(example)）"
+    }
+
+    /// 「视频也导入（8 个 · 24 GB）」—— 放到哪上面那一行说了。
+    private func videoToggleText(_ plan: CardImporter.Plan) -> String {
+        let size = BatchStore.sizeText(plan.videos.newBytes)
+        return "视频也导入（\(plan.videos.newCount) 个 · \(size)）"
     }
 
     /// 「RAW+JPG 还是一对」只对卡上本来就成对、一起改名的那些成立；RAW、JPG 分卡存又认不准是不是同一帧的，
@@ -736,14 +808,20 @@ struct CardImportSheet: View {
             if !plan.copies.isEmpty && plan.enoughSpace {
                 Toggle("导入完直接开始分析", isOn: $analyzeAfter)
             }
+            if plan.videos.newCount > 0 {
+                Toggle(videoToggleText(plan), isOn: Binding(
+                    get: { plan.videos.included },
+                    set: { center.setImportVideos($0) }))
+                    .help("放进导入位置里的「视频」子文件夹。照片先导完再导视频，同样校验、绝不覆盖；开着备份也备份一份。记住这个选择，以后插卡照它来")
+            }
             // 第二份备份（Photo Mechanic 的 Secondary、Lightroom 的「Make a Second Copy To」）。
-            if !plan.copies.isEmpty || plan.backup != nil {
+            if plan.hasNew || plan.backup != nil {
                 Toggle("同时备份一份到另一块盘", isOn: Binding(
                     get: { center.settings.backupOn && !offer.skipBackup },
                     set: { center.setBackupEnabled($0) }))
                     .help("主目标那份校验过以后再写一份到备份盘：同样校验、绝不覆盖。备份盘出问题不影响主目标，导完照实说")
             }
-            if plan.skippedImported > 0 || offer.includeImported {
+            if hasImported(plan) || offer.includeImported {
                 Toggle("以前导入过的也再导一遍", isOn: Binding(
                     get: { offer.includeImported },
                     set: { center.replan(includeImported: $0) }))
@@ -797,7 +875,7 @@ struct CardImportSheet: View {
 /// LABELGUI_DATA_DIR=<临时> LabelGUI --card-ui <card_dir> <out.png> --dest <dir> [--reimport] [--running | --importing]
 ///   [--planning] [--free-bytes N] [--name 卷名]
 /// 用假卡读出真的计划，把确认框画成 PNG（界面不能开）。--running = 假装正在分析；--importing = 假装在导另一张卡；
-/// --planning = 还在读卡；--free-bytes = 假装目标盘只剩这么多。
+/// --planning = 还在读卡；--free-bytes = 假装目标盘只剩这么多；--no-videos = 「视频也导入」关着。
 /// --dest 也可以换成 --dest-root <根目录>（记住的导入位置，按今天建 yyyyMMdd；不在 = 画「导入位置找不到」）
 /// 或 --into-existing <已有文件夹>（这次导进已有的文件夹）—— 只在内存里，不写设置文件。
 /// --backup <备份根目录>：开着第二份备份（--backup-free-bytes N 假装备份盘只剩这么多）。
@@ -831,6 +909,7 @@ enum CardImportSnapshot {
             settings.backup = CardImporter.savedFolder(for: URL(fileURLWithPath: backupRoot))
             settings.backupEnabled = true
         }
+        if args.contains("--no-videos") { settings.importVideos = false }
         center.settings = settings
         let target: CardImporter.Target
         if let destPath = option("--dest") {
@@ -868,7 +947,8 @@ enum CardImportSnapshot {
                 offer.plan = try CardImporter.plan(source: card, destination: target.destination, mustExist: target.mustExist,
                                                    backup: backupTarget,
                                                    ledger: .load(from: appDataDir.appendingPathComponent(CardImporter.ledgerFileName)),
-                                                   includeImported: args.contains("--reimport"))
+                                                   includeImported: args.contains("--reimport"),
+                                                   includeVideos: settings.videosOn)
                 offer.includeImported = args.contains("--reimport")
             } catch {
                 offer.error = "读不了这张卡：\(error.localizedDescription)"
@@ -969,7 +1049,8 @@ enum CardImportQueueSelftest {
         /// includeImported：几轮导进不同的文件夹，账本里已经有了，默认按「以前导入过的也再导一遍」出计划。
         func offer(_ card: URL, into dest: URL, includeImported: Bool = true) {
             guard let plan = try? CardImporter.plan(source: card, destination: dest,
-                                                    ledger: .load(from: ledgerURL), includeImported: includeImported) else {
+                                                    ledger: .load(from: ledgerURL), includeImported: includeImported,
+                                                    includeVideos: true) else {
                 print("读不了 \(card.path)")
                 exit(1)
             }
