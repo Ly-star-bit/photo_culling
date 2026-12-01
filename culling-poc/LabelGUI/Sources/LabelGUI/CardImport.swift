@@ -325,32 +325,25 @@ enum CardImporter {
 
     // MARK: 找卡
 
-    /// 这个宗卷是相机存储卡吗：可移除或可推出、本地、根目录有 DCIM 文件夹。
-    /// 插上任何盘（Time Machine 备份盘、网络共享、DMG）都会收到挂载通知，别去扫 4TB 的备份盘。
+    /// 这个宗卷是相机存储卡吗：卷像存储卡（CardVolumeFacts.media：可移除 / 可推出，或者外接的固定磁盘 —— CFexpress
+    /// 读卡器就这样报）、根目录有 DCIM 文件夹。
+    /// 插上任何盘（Time Machine 备份盘、网络共享、DMG）都会收到挂载通知，别去扫 4TB 的备份盘：先看卷属性，像卡才去看 DCIM。
     /// 第一次访问可移除宗卷会弹系统授权框 —— 别在主线程上调。
     static func cardVolume(at root: URL) -> Volume? {
-        let keys: Set<URLResourceKey> = [
-            .volumeIsRemovableKey, .volumeIsEjectableKey, .volumeIsLocalKey,
-            .volumeIsRootFileSystemKey, .volumeLocalizedNameKey, .volumeNameKey, .volumeUUIDStringKey,
-        ]
-        guard let v = try? root.resourceValues(forKeys: keys) else { return nil }
-        if v.volumeIsRootFileSystem == true || v.volumeIsLocal == false { return nil }
-        guard v.volumeIsRemovable == true || v.volumeIsEjectable == true else { return nil }
+        guard let facts = volumeFactsOverride?(root) ?? volumeFacts(of: root), facts.media == .possible else { return nil }
         guard isDirectory(root.appendingPathComponent("DCIM")) else { return nil }
-        return Volume(root: root, name: v.volumeLocalizedName ?? v.volumeName ?? root.lastPathComponent,
-                      uuid: v.volumeUUIDString)
+        let uuid = (try? root.resourceValues(forKeys: [.volumeUUIDStringKey]))?.volumeUUIDString
+        return Volume(root: root, name: facts.name ?? root.lastPathComponent, uuid: uuid)
     }
 
-    /// 有插着的可移除盘，但系统不让读（「隐私与安全性 › 文件与文件夹 › 可移除的宗卷」没开）——
+    /// 有插着的、像存储卡的盘（和 cardVolume 同一条），但系统不让读（「隐私与安全性 › 文件与文件夹 › 可移除的宗卷」没开）——
     /// 这时 cardVolume 看不到 DCIM，会被当成「没插卡」。手动「从存储卡导入…」找不到卡时用它说清楚。
-    /// 会读每个可移除盘的根目录（可能弹系统授权框）：只给界面里手动点的那条路用，无头参数走不到。
+    /// 会读每个这样的盘的根目录（可能弹系统授权框）：只给界面里手动点的那条路用，无头参数走不到。
     static func removableAccessDenied() -> Bool {
-        let keys: Set<URLResourceKey> = [.volumeIsRemovableKey, .volumeIsEjectableKey, .volumeIsRootFileSystemKey]
-        let urls = FileManager.default.mountedVolumeURLs(includingResourceValuesForKeys: Array(keys),
+        let urls = FileManager.default.mountedVolumeURLs(includingResourceValuesForKeys: nil,
                                                          options: [.skipHiddenVolumes]) ?? []
         for root in urls {
-            guard let v = try? root.resourceValues(forKeys: keys), v.volumeIsRootFileSystem != true,
-                  v.volumeIsRemovable == true || v.volumeIsEjectable == true else { continue }
+            guard volumeFacts(of: root)?.media == .possible else { continue }
             do {
                 _ = try FileManager.default.contentsOfDirectory(atPath: root.path)
             } catch {

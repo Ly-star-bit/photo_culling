@@ -308,6 +308,36 @@ struct CardVolumeFacts: Equatable {
     /// 卷的挂载点（/Volumes/EOS_DIGITAL）。
     var volumePath: String?
     var name: String?
+    /// 接在内部总线上（内置硬盘 = true）；外接的读卡器、硬盘 = false；映像、网络卷常是 nil。
+    var internalBus: Bool? = nil
+    /// 文件系统（statfs 的 f_fstypename，小写：exfat / msdos / apfs / hfs…）。
+    var fileSystem: String? = nil
+
+    /// 这种卷可不可能是存储卡（还要看 DCIM 在不在卷根）。
+    enum Media: Equatable {
+        case no
+        case possible
+        /// 可不可移除、可不可推出都读不出来。
+        case unknown
+    }
+
+    /// 相机不会把卡格式化成这几种：外置工作盘、Time Machine 盘多半是它们，连根目录都不用去看。
+    /// 只排除、不列「相机用哪几种」：exFAT / FAT 换了驱动报的名字会变，列白名单又会悄悄漏掉一张卡。
+    static let nonCameraFileSystems: Set<String> = ["apfs", "hfs", "ntfs"]
+
+    /// 认卡（cardVolume）、没授权的提示（removableAccessDenied）、不往卡上写（classifyCardSession）都用这一条，别再各写
+    /// 各的 —— 认不出的卡，写保护也跟着失效。
+    /// CFexpress 卡是 NVMe 盘，读卡器常把它报成外接的固定磁盘：不可移除、也不可推出（2026-12-01 用户的 LUMIX 卡：
+    /// 可移除 = false、可推出 = false、内置 = false、ExFAT）。以前只认「可移除或可推出」，插上一点反应都没有。
+    var media: Media {
+        if rootFileSystem == true || local == false { return .no }
+        if removable == true || ejectable == true { return .possible }
+        if removable == nil && ejectable == nil { return .unknown }
+        // 固定磁盘：明确接在外面的才算（内置的第二块盘、说不清的不算）。
+        guard internalBus == false else { return .no }
+        if let fileSystem, Self.nonCameraFileSystems.contains(fileSystem) { return .no }
+        return .possible
+    }
 }
 
 /// 这一场是不是开在存储卡上。
@@ -375,27 +405,41 @@ extension CardImporter {
     static func volumeFacts(of url: URL) -> CardVolumeFacts? {
         let keys: Set<URLResourceKey> = [
             .volumeIsRemovableKey, .volumeIsEjectableKey, .volumeIsRootFileSystemKey, .volumeIsLocalKey,
-            .volumeURLKey, .volumeLocalizedNameKey, .volumeNameKey,
+            .volumeIsInternalKey, .volumeURLKey, .volumeLocalizedNameKey, .volumeNameKey,
         ]
         guard let v = try? url.resourceValues(forKeys: keys) else { return nil }
         return CardVolumeFacts(removable: v.volumeIsRemovable, ejectable: v.volumeIsEjectable,
                                rootFileSystem: v.volumeIsRootFileSystem, local: v.volumeIsLocal,
-                               volumePath: v.volume?.path, name: v.volumeLocalizedName ?? v.volumeName)
+                               volumePath: v.volume?.path, name: v.volumeLocalizedName ?? v.volumeName,
+                               internalBus: v.volumeIsInternal, fileSystem: fileSystemType(of: url))
+    }
+
+    /// 文件系统的名字（statfs）：只问这个卷的挂载信息，不列目录。
+    private static func fileSystemType(of url: URL) -> String? {
+        var fs = statfs()
+        guard statfs(url.path, &fs) == 0 else { return nil }
+        let name = withUnsafeBytes(of: &fs.f_fstypename) { raw in
+            String(decoding: raw.prefix { $0 != 0 }, as: UTF8.self)
+        }
+        return name.isEmpty ? nil : name.lowercased()
     }
 
     static func isDCIM(_ component: String) -> Bool { component.caseInsensitiveCompare("DCIM") == .orderedSame }
 
     /// 判断表（纯函数，--session-move-selftest 逐条验）。`hasDCIMChild` = 这个文件夹下面直接有 DCIM（打开的是卡的根）。
-    /// 路径里没有 DCIM、下面也没有的，不看卷属性直接「不是」。有的话：系统盘 / 网络卷不是；可移除或可推出、而且 DCIM
-    /// 就在卷的根下面（相机就是这样写卡的）才是 —— 外置 SSD 上某个备份文件夹里的 DCIM 不算；读不出来的按「可能是」。
+    /// 路径里没有 DCIM、下面也没有的，不看卷属性直接「不是」。有的话：卷像存储卡（CardVolumeFacts.media，和认卡同一条）、
+    /// 而且 DCIM 就在卷的根下面（相机就是这样写卡的）才是 —— 系统盘 / 内置盘 / 网络卷不是，外置 SSD 上某个备份文件夹里的
+    /// DCIM 也不算；读不出来的按「可能是」。
     static func classifyCardSession(path: String, hasDCIMChild: Bool, facts: CardVolumeFacts?) -> CardSessionCheck {
         let components = URL(fileURLWithPath: path).standardizedFileURL.pathComponents
         guard components.contains(where: isDCIM) || hasDCIMChild else { return .no }
         let maybe = CardSessionCheck(kind: .maybe, name: facts?.name, root: facts?.volumePath)
-        guard let facts, let rootFS = facts.rootFileSystem else { return maybe }
-        if rootFS || facts.local == false { return .no }
-        if facts.removable == nil && facts.ejectable == nil { return maybe }
-        guard facts.removable == true || facts.ejectable == true else { return .no }
+        guard let facts, facts.rootFileSystem != nil else { return maybe }
+        switch facts.media {
+        case .no: return .no
+        case .unknown: return maybe
+        case .possible: break
+        }
         guard let volumePath = facts.volumePath else { return maybe }
         let volume = URL(fileURLWithPath: volumePath).standardizedFileURL.pathComponents
         guard components.starts(with: volume) else { return maybe }

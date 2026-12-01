@@ -16,7 +16,8 @@ import ImageIO
 ///     对不上不改 manifest、不换书签；照片拷回原路径的照常改过去。
 ///   - 导卡选日期文件夹：yyyyMMdd 被改了名 / 挪走的那一场占着（key 是原路径的哈希）就换成 yyyyMMdd-2。
 ///   - 实时桥（followBookmark: false）不跟书签、不认回、不改路径。
-///   - 存储卡：判断表（DCIM 在卷根 + 可移除 / 可推出才算；外置 SSD、系统盘、网络卷不算；读不出来按「可能是」），
+///   - 存储卡：判断表（DCIM 在卷根 + 可移除 / 可推出，或者外接的固定磁盘（CFexpress 读卡器）才算；外置 SSD 上的工作文件夹、
+///     APFS / HFS+ / NTFS 的固定盘、内置盘、系统盘、网络卷不算；读不出来按「可能是」），插卡认卡（cardVolume）用同一张表，
 ///     真读一个系统盘上的 DCIM 文件夹不算卡；编的卷属性（CardImporter.volumeFactsOverride，不挂真的卡 —— hdiutil 挂的映像
 ///     会弹「可移除的宗卷」授权框）打开卡上的 DCIM/100CANON：移废片、写 XMP、高 ISO 复制、导出到卡上、选片确认表存到卡上、复制原片到卡上、水印导出到卡上（含「导出到 水印导出/」）、拼图默认目录和「选择…」选到卡上都挡住，
 ///     卡上一个文件都没多、没少；导出到卡外照常；外置 SSD 上的工作文件夹照常。
@@ -946,7 +947,10 @@ extension SessionMoveSelfTest {
         let nas = CardVolumeFacts(removable: false, ejectable: true, rootFileSystem: false, local: false,
                                   volumePath: "/Volumes/photo", name: "photo")
         let fixedDisk = CardVolumeFacts(removable: false, ejectable: false, rootFileSystem: false, local: true,
-                                        volumePath: "/Volumes/Data2", name: "Data2")
+                                        volumePath: "/Volumes/Data2", name: "Data2", internalBus: true, fileSystem: "exfat")
+        // CFexpress Type B + 读卡器，照抄用户那张 LUMIX 卡的真值（2026-12-01）。
+        let cfe = CardVolumeFacts(removable: false, ejectable: false, rootFileSystem: false, local: true,
+                                  volumePath: "/Volumes/LUMIX", name: "LUMIX", internalBus: false, fileSystem: "exfat")
         func kind(_ path: String, child: Bool = false, _ facts: CardVolumeFacts?) -> CardSessionCheck.Kind {
             CardImporter.classifyCardSession(path: path, hasDCIMChild: child, facts: facts).kind
         }
@@ -964,6 +968,47 @@ extension SessionMoveSelfTest {
         check(kind("/Users/x/Pictures/卡备份/DCIM/100CANON", system) == .no, "系统盘上拷出来的 DCIM → 不是")
         check(kind("/Volumes/photo/DCIM/100CANON", nas) == .no, "网络卷上的 DCIM → 不是")
         check(kind("/Volumes/Data2/DCIM/100CANON", fixedDisk) == .no, "不可移除、不可推出的内置第二块盘 → 不是")
+        check(CardImporter.classifyCardSession(path: "/Volumes/LUMIX/DCIM/100_PANA", hasDCIMChild: false, facts: cfe)
+              == CardSessionCheck(kind: .card, name: "LUMIX", root: "/Volumes/LUMIX"),
+              "CFexpress 卡（外接的固定磁盘，不可移除也不可推出）→ 是卡，带卡名和挂载点")
+        check(kind("/Volumes/LUMIX", child: true, cfe) == .card, "打开的是 CFexpress 卡的根 → 是卡")
+        check(kind("/Volumes/LUMIX/项目/0321", cfe) == .no, "外接固定盘上的工作文件夹（路径里没有 DCIM）→ 不是")
+        check(kind("/Volumes/LUMIX/备份/DCIM/100_PANA", cfe) == .no, "外接固定盘上备份的 DCIM（不在卷根下）→ 不是")
+        // 插卡认卡和上面的写保护用同一条：真的建文件夹、编卷属性，走 cardVolume 本身。
+        let mount = dir.appendingPathComponent("LUMIX")
+        let empty = dir.appendingPathComponent("没有DCIM")
+        try? FileManager.default.createDirectory(at: mount.appendingPathComponent("DCIM/100_PANA"), withIntermediateDirectories: true)
+        try? FileManager.default.createDirectory(at: empty, withIntermediateDirectories: true)
+        func detect(_ root: URL, _ facts: CardVolumeFacts) -> CardImporter.Volume? {
+            CardImporter.volumeFactsOverride = { _ in facts }
+            defer { CardImporter.volumeFactsOverride = nil }
+            return CardImporter.cardVolume(at: root)
+        }
+        let found = detect(mount, cfe)
+        check(found?.name == "LUMIX" && found?.root == mount, "插上 CFexpress 卡：认得出来，带卡名", "\(String(describing: found))")
+        check(detect(empty, cfe) == nil, "外接固定盘、根目录没有 DCIM：不认")
+        check(detect(mount, card) != nil, "普通的可移除卡：照样认")
+        var variants: [(String, CardVolumeFacts, Bool)] = [
+            ("可推出的盘", ssd, true), ("内置的第二块盘", fixedDisk, false), ("系统盘", system, false), ("网络卷", nas, false),
+        ]
+        for (fs, yes) in [("msdos", true), ("lifs", true), ("apfs", false), ("hfs", false), ("ntfs", false)] {
+            var f = cfe
+            f.fileSystem = fs
+            variants.append(("外接固定盘、\(fs)", f, yes))
+        }
+        var noFS = cfe
+        noFS.fileSystem = nil
+        variants.append(("外接固定盘、文件系统读不出来", noFS, true))
+        var noBus = cfe
+        noBus.internalBus = nil
+        variants.append(("固定盘、说不清内置还是外接", noBus, false))
+        for (label, facts, yes) in variants {
+            let detected = detect(mount, facts) != nil
+            let guarded = CardImporter.classifyCardSession(path: (facts.volumePath ?? "") + "/DCIM/100_PANA",
+                                                           hasDCIMChild: false, facts: facts).kind == .card
+            check(detected == yes && guarded == yes, "\(label)、根目录有 DCIM：认卡和写保护都\(yes ? "算" : "不算")",
+                  "认卡 \(detected)、写保护 \(guarded)")
+        }
         check(kind("/Volumes/EOS_DIGITAL/DCIM/100CANON", nil) == .maybe, "卷属性整个读不出来 → 可能是卡（照样挡）")
         var noRemovable = card
         noRemovable.removable = nil
@@ -992,6 +1037,8 @@ extension SessionMoveSelfTest {
         try? FileManager.default.createDirectory(at: real, withIntermediateDirectories: true)
         let facts = CardImporter.volumeFacts(of: real)
         check(facts?.rootFileSystem == true, "真读卷属性：数据目录在系统盘上", "\(String(describing: facts))")
+        check(facts?.fileSystem == "apfs", "真读卷属性：系统盘的文件系统是 apfs（statfs）", facts?.fileSystem ?? "nil")
+        check(CardImporter.cardVolume(at: dir) == nil, "真读：下面有 DCIM 的系统盘文件夹，插卡认卡也不认")
         check(CardImporter.cardSession(for: real) == .no, "真读：系统盘上的 DCIM/100CANON 不算卡")
         check(CardImporter.cardSession(for: dir) == .no, "真读：下面有 DCIM 的系统盘文件夹不算卡")
     }
@@ -1013,8 +1060,15 @@ extension SessionMoveSelfTest {
         ])
         let cardPath = card.path
         let ssdPath = ssd.path
+        let cfe = root.appendingPathComponent("LUMIX")
+        let cfePath = cfe.path
         CardImporter.volumeFactsOverride = { url in
             let path = url.standardizedFileURL.path
+            // CFexpress 卡：外接的固定磁盘，不可移除也不可推出。
+            if path.hasPrefix(cfePath + "/") || path == cfePath {
+                return CardVolumeFacts(removable: false, ejectable: false, rootFileSystem: false, local: true,
+                                       volumePath: cfePath, name: "LUMIX", internalBus: false, fileSystem: "exfat")
+            }
             if path.hasPrefix(cardPath + "/") || path == cardPath {
                 return CardVolumeFacts(removable: true, ejectable: true, rootFileSystem: false, local: true,
                                        volumePath: cardPath, name: "EOS_DIGITAL")
@@ -1185,6 +1239,31 @@ extension SessionMoveSelfTest {
         check(batch.switchSession(to: backup) && !batch.isCardSession, "外置 SSD 上备份的 DCIM：不当卡")
         check(batch.switchSession(to: dcim) && batch.isCardSession, "切回卡上那一场：又认出是卡")
         check(batch.switchSession(to: work) && !batch.isCardSession, "切到别的场次：卡的标记跟着清掉")
+
+        // CFexpress 卡（读卡器报成外接的固定磁盘）：认不出来的话，移废片、写 XMP 就直接落在卡上。
+        let cfeDCIM = cfe.appendingPathComponent("DCIM/100_PANA")
+        FileSafetySelfTest.writeShoot(cfeDCIM, [
+            Fake(id: "P1000001", raw: "P1000001.JPG", jpeg: true),
+            Fake(id: "P1000002", raw: "P1000002.JPG", jpeg: true),
+        ])
+        check(batch.switchSession(to: cfeDCIM) && batch.items.count == 2
+              && batch.cardSession == CardSessionCheck(kind: .card, name: "LUMIX", root: cfePath),
+              "打开 CFexpress 卡上的 DCIM/100_PANA：认出是存储卡「LUMIX」", "\(batch.cardSession)")
+        batch.setOverride("P1000001", .pick)
+        batch.setOverride("P1000002", .reject)
+        // 同上：万一闸失效，也不往真的废纸篓里放东西。
+        try? fm.removeItem(at: cfeDCIM.appendingPathComponent("P1000002.JPG"))
+        let cfeBefore = (fm.subpaths(atPath: cfe.path) ?? []).sorted()
+        batch.trashRejects()
+        FileSafetySelfTest.wait(batch)
+        check((batch.lastError ?? "").contains(".Trashes") && batch.items.count == 2,
+              "　…… 移废片：不移", batch.lastError ?? "nil")
+        batch.exportXMP(.all)
+        FileSafetySelfTest.wait(batch)
+        check((batch.lastError ?? "").contains("不带 .xmp"), "　…… 写 XMP：不写", batch.lastError ?? "nil")
+        let cfeAfter = (fm.subpaths(atPath: cfe.path) ?? []).sorted()
+        check(cfeAfter == cfeBefore, "　…… 卡上一个文件都没多、没少", "\(cfeAfter)")
+        check(batch.switchSession(to: work) && !batch.isCardSession, "　…… 切回外置 SSD 上的工作文件夹：不当卡")
 
         // 水印页的「导出到 水印导出/」是在别的场次拦下的（照片所在的卡上文件夹），之后批量页换到卡上那一场再点：不换、不导。
         wm.outputDir = dcim.appendingPathComponent("成品")
