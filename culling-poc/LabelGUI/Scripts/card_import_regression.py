@@ -1144,15 +1144,20 @@ run_card(only, data_v9, day1)
 r = run_card_env(only, data_v9, os.path.join(WORK, "v9_20261002"), {}, "--backup", broot, "--reimport", "--plan-only")
 check("重导提醒：以前导到" in r.stdout and "v9_20261001，" in r.stdout and "v9_20261001/视频" not in r.stdout, "写的是 v9_20261001")
 
-print("V10. DCIM 以外的视频：不导，但数出来、提醒先别格式化；低码率代理（SUB）和别的文件夹不数")
-outside = mkcard("card_v10", {"DCIM/100MSDCF/DSC00001.JPG": rand(9000), "PRIVATE/M4ROOT/CLIP/C0001.MP4": rand(9000),
-                              "PRIVATE/M4ROOT/SUB/C0001S03.MP4": rand(900), "PRIVATE/AVCHD/BDMV/STREAM/00000.MTS": rand(9000),
-                              "电影/不相干.mp4": rand(9000)})
+print("V10. 导不了的视频：P2、CinemaDNG、不认识的位置 —— 不导，但按段数出来、提醒先别格式化")
+outside = mkcard("card_v10", {"DCIM/100MSDCF/DSC00001.JPG": rand(9000),
+                              "CONTENTS/VIDEO/0001AB.MXF": rand(9000), "CONTENTS/AUDIO/0001AB00.MXF": rand(900),
+                              "CONTENTS/AUDIO/0001AB01.MXF": rand(900),
+                              "CINEMA/A001_001/A001_001_20240101_000001.DNG": rand(900),
+                              "CINEMA/A001_001/A001_001_20240101_000002.DNG": rand(900),
+                              "新相机/CLIP/0001.MP4": rand(9000), "根目录.MP4": rand(900),
+                              "新相机/一/二/三/四/太深.MP4": rand(900), "$RECYCLE.BIN/删掉的.MP4": rand(900)})
 d = os.path.join(WORK, "dest_v10")
 r = run_card(outside, os.path.join(WORK, "data_v10"), d)
 notice = next((x for x in r.stdout.splitlines() if x.startswith("导入提醒：")), "")
-check(listing(d) == ["DSC00001.JPG"], f"只导了照片（{listing(d)}）")
-check("DCIM 以外还有 2 个视频不会导入" in notice and "PRIVATE/" in notice and "先别格式化" in notice
+check(listing(d) == ["DSC00001.JPG"], f"只导了照片，DNG 帧没被当成照片（{listing(d)}）")
+check("卡上还有 4 个视频导不了" in notice and "先别格式化" in notice and "整个" in notice
+      and all(f"「{x}」" in notice for x in ("CONTENTS", "CINEMA", "新相机", "根目录.MP4"))
       and "再插一次" not in notice, f"提醒：{notice}")
 
 print("V11. 视频放不下、光照片放得下：说得出来（关掉「视频也导入」就能导）")
@@ -1172,6 +1177,56 @@ if not ROOT_USER:
     r = run_card(bad, os.path.join(WORK, "data_v12"), d, "--via-store", "--no-analyze")
     check("10 个文件没导进来" in r.stdout and "先别格式化" in r.stdout, "10 个视频都算没导进来（后面没试的也算），先别格式化")
     check("现在打开的：" in r.stdout and "dest_v12 ·" in r.stdout and vids(d) == [], "照片都导完了：照样打开那个文件夹")
+
+print("V13. 各家相机放视频的位置都认，全放进同一个「视频」文件夹；低码率代理和视频缩略图不算；再插一次全跳过")
+CAMS = {
+    "索尼 SD": "PRIVATE/M4ROOT/CLIP/C0001.MP4", "索尼 CFexpress A": "M4ROOT/CLIP/C0002.MP4",
+    "索尼旧款 MP4": "MP_ROOT/100ANV01/MAH00001.MP4", "索尼 MXF": "XDROOT/Clip/A001C001_240101AB.MXF",
+    "XDCAM EX": "BPAV/CLPR/709_0001_01/709_0001_01.MP4", "AVCHD": "PRIVATE/AVCHD/BDMV/STREAM/00000.MTS",
+    "佳能 R5 II MP4": "XFVC/REEL_0001/A_0001C001H240101_101010AB_CANON.MP4",
+    "佳能 R5 II RAW": "CRM/REEL_0001/A_0001C002X240101_101010AB_CANON.CRM",
+    "佳能 XF-AVC": "CONTENTS/CLIPS001/A001C003_240101AB_CANON.MXF", "佳能旧款": "DCIM/100CANON/MVI_0001.MP4",
+    "尼康 N-RAW": "DCIM/100NCZ_8/DSC_0002.NEV", "尼康 N-RAW 代理": "DCIM/100NCZ_8/DSC_0002.MP4",
+    "富士": "DCIM/100_FUJI/DSCF0001.MOV", "松下": "DCIM/100_PANA/P1000001.MOV", "适马 fp": "CINEMA/A001_001_20240101.MOV",
+    "GoPro": "DCIM/100GOPRO/GX010001.MP4", "GoPro MAX": "DCIM/100GOPRO/GS010001.360",
+    "大疆": "DCIM/DJI_001/DJI_0001.MP4", "大疆 Osmo 360": "DCIM/DJI_001/CAM_0001.OSV",
+    "Insta360": "DCIM/Camera01/VID_0001.insv", "标清摄像机": "SD_VIDEO/PRG001/MOV001.MOD",
+}
+vf = {rel: rand(9000) for rel in CAMS.values()}
+want13 = {os.path.basename(rel): data_sha(data) for rel, data in vf.items()}
+vf.update({"DCIM/100MSDCF/DSC00001.JPG": rand(9000), "PRIVATE/M4ROOT/SUB/C0001S03.MP4": rand(900),
+           "PRIVATE/M4ROOT/THMBNL/C0001T01.JPG": rand(900), "PRIVATE/M4ROOT/CLIP/C0001M01.XML": rand(900),
+           "XDROOT/Sub/A001C001_240101ABS03.MP4": rand(900), "DCIM/100GOPRO/GX010001.LRV": rand(900),
+           "DCIM/DJI_001/DJI_0001.LRF": rand(900)})
+cams = mkcard("card_v13", vf)
+cams_before = tree(cams)
+d = os.path.join(WORK, "dest_v13")
+data_v13 = os.path.join(WORK, "data_v13")
+r = run_card(cams, data_v13, d)
+for cam, rel in CAMS.items():
+    name = os.path.basename(rel)
+    check(name in vids(d) and vsha(d, name) == want13[name], f"{cam}：{rel}")
+check(vids(d) == sorted(want13), f"「视频」里只有这些（{len(vids(d))} 个），没有代理")
+check(listing(d) == ["DSC00001.JPG", "视频"], f"缩略图没被当成照片（{listing(d)}）")
+check("导不了" not in r.stdout and tree(cams) == cams_before, "没有说导不了的；卡上一个字节没动")
+r = run_card(cams, data_v13, d, "--plan-only")
+check(f"以前导入过 {len(CAMS)} 个" in r.stdout and "要导入 0 个" in r.stdout, "再插一次：全都导过了，跳过")
+
+print("V14. 只录视频、没有 DCIM 的卡：视频照导，缩略图不当成照片；几个位置里同名的改名、不覆盖")
+vf = {"M4ROOT/CLIP/C0001.MP4": rand(9000), "PRIVATE/M4ROOT/CLIP/C0001.MP4": rand(9000),
+      "M4ROOT/THMBNL/C0001T01.JPG": rand(900), "M4ROOT/SUB/C0001S03.MP4": rand(900)}
+d = os.path.join(WORK, "dest_v14")
+r = run_card(mkcard("card_v14", vf), os.path.join(WORK, "data_v14"), d)
+check(vids(d) == ["C0001.MP4", "C0001_2.MP4"] and listing(d) == ["视频"], f"两个都在（{vids(d)}），没有照片（{listing(d)}）")
+check({vsha(d, n) for n in vids(d)} == {data_sha(vf["M4ROOT/CLIP/C0001.MP4"]), data_sha(vf["PRIVATE/M4ROOT/CLIP/C0001.MP4"])},
+      "两个的内容都对")
+
+print("V15. 根目录有 DCIM 的外置硬盘：用户自己叫 Private / Cinema / CRM / Contents 的文件夹里的片子不搬过来，只提醒")
+d = os.path.join(WORK, "dest_v15")
+r = run_card(mkcard("card_v15", {"DCIM/100CANON/IMG_0001.JPG": rand(9000), "Private/家里.mp4": rand(900),
+                                 "Cinema/电影.mov": rand(900), "Contents/Video课/一.mp4": rand(900),
+                                 "CRM/客户.mp4": rand(900)}), os.path.join(WORK, "data_v15"), d)
+check(vids(d) == [] and "卡上还有 4 个视频导不了" in r.stdout, f"没搬（{vids(d)}），说了有 4 个没导")
 
 print("F. 存储卡从头到尾没被动过")
 check(tree(CARD) == card_before, "卡上每个文件的大小 / 修改时间 / SHA-256 都和开始时一样")

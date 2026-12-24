@@ -988,6 +988,14 @@ extension SessionMoveSelfTest {
         check(found?.name == "LUMIX" && found?.root == mount, "插上 CFexpress 卡：认得出来，带卡名", "\(String(describing: found))")
         check(detect(empty, cfe) == nil, "外接固定盘、根目录没有 DCIM：不认")
         check(detect(mount, card) != nil, "普通的可移除卡：照样认")
+        // 只录视频的卡没有 DCIM：靠相机录视频建的文件夹认。CRM / Cinema 这种普通硬盘上也会有的名字不算。
+        for (folder, yes) in [("PRIVATE/M4ROOT/CLIP", true), ("M4ROOT/CLIP", true), ("XDROOT/Clip", true), ("XFVC/REEL_0001", true),
+                              ("PRIVATE/AVCHD/BDMV", true), ("MP_ROOT/100ANV01", true), ("CONTENTS/CLIPS001", true),
+                              ("Private/照片", false), ("CRM/客户", false), ("Cinema/电影", false), ("Contents/MacOS", false)] {
+            let root = dir.appendingPathComponent("只有视频-" + folder.replacingOccurrences(of: "/", with: "-"))
+            try? FileManager.default.createDirectory(at: root.appendingPathComponent(folder), withIntermediateDirectories: true)
+            check((detect(root, card) != nil) == yes, "没有 DCIM、有 \(folder) 的可移除卡：\(yes ? "认" : "不认")")
+        }
         var variants: [(String, CardVolumeFacts, Bool)] = [
             ("可推出的盘", ssd, true), ("内置的第二块盘", fixedDisk, false), ("系统盘", system, false), ("网络卷", nas, false),
         ]

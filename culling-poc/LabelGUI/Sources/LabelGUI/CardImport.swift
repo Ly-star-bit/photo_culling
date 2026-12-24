@@ -18,9 +18,11 @@ import Darwin
 //    不能顶替卡上的原片。
 // 6. 卡上有读不出来的地方、有没导的文件，都要说出来，不能装作卡上就这么多。
 //
-// 视频（2026-12-01）：DCIM 里的视频放进目标里的「视频」子文件夹（第二份备份里也是），走同一个 copyOne、同一本账本。
-// 和照片分开算：照片先导完再导视频；每个视频自己一条，不和同名的照片配对。DCIM 以外的视频（索尼的 PRIVATE/M4ROOT、
-// AVCHD……靠自己那套目录结构认片段，拆出来会丢信息）不导，但要数出来、提醒先别格式化。
+// 视频（2026-12-01）：卡上的视频都放进目标里的「视频」子文件夹（第二份备份里也是），走同一个 copyOne、同一本账本。
+// 和照片分开算：照片先导完再导视频；每个视频自己一条，不和同名的照片配对。
+// 视频在卡上的位置各家不一样（2026-12-23）：DCIM 里的，和 DCIM 以外 cameraVideoPaths 那张表里的（索尼、佳能新机、AVCHD……）
+// 都导，不带卡上的目录。拆开就没法用的（P2 画面和声音分开存、CinemaDNG 一帧一个文件）和不认识的位置上的视频不导，
+// 但要数出来、提醒先别格式化。
 //
 // 「以前导入过」记在 appDataDir/import_ledger.json：原文件名|大小|指纹（头尾各 64KB 的 SHA-256）。
 // 只有复制并校验通过、或整份比对一致的才记。不用修改时间 —— FAT 卡的时间只精确到 2 秒，
@@ -33,6 +35,8 @@ enum CardImporter {
     static let rawLikeExtensions: Set<String> = ImageLoader.rawExtensions.union(["gpr", "mef", "kdc", "x3f"])
     static let videoExtensions: Set<String> = [
         "mp4", "mov", "mts", "m2ts", "avi", "mxf", "crm", "braw", "insv", "r3d", "mpg", "mpeg", "m4v", "3gp",
+        // 尼康 N-RAW（旁边同名的 MP4 只是低码率代理）、GoPro MAX、大疆 Osmo 360、老式标清摄像机（JVC / 松下 / 佳能 FS）。
+        "nev", "360", "osv", "mod", "tod",
     ]
     /// 相机自己写在 DCIM 里的配套小文件（视频缩略图、低码率代理、目录、元数据）：不导，也不当成
     /// 「没导的其他文件」去提醒。录音备注（WAV）不在这里 —— 那是拍摄者录的，要提一句。
@@ -42,9 +46,31 @@ enum CardImporter {
     /// 视频放进目标里的这个子文件夹。不加进 ImageLoader.excludedSubfolders：分析本来就不认视频，加了反而会把用户自己
     /// 叫「视频」的文件夹里的照片漏掉。
     static let videoSubfolder = "视频"
-    /// 卡根目录下、DCIM 以外相机会放视频的地方：只数、不导。不扫整张卡 —— 根目录有 DCIM 的外置硬盘也算卡，
-    /// 别去翻一遍 4TB 的盘。
-    static let outsideVideoRoots = ["PRIVATE", "M4ROOT", "XDROOT", "CONTENTS", "AVCHD"]
+    /// DCIM 以外，各家相机放视频的位置（相对卡根目录的路径，不分大小写）：这里的视频照导。写得窄是故意的 ——
+    /// 根目录有 DCIM 的外置硬盘也算卡，用户自己叫 Private、Cinema 的文件夹里的片子不能一起搬过来。
+    static let cameraVideoPaths = [
+        // 索尼 XAVC S / HS（SD 卡在 PRIVATE 里，CFexpress A 卡直接在根目录）、FX6 这类的 MXF、AVCHD（索尼 / 松下 / 佳能）。
+        #"^(PRIVATE/)?(M4ROOT|XDROOT|AVCHD)/"#,
+        // 索尼早几年的 MP4、XDCAM EX；老式标清摄像机的 .MOD。
+        #"^(MP_ROOT|BPAV|SD_VIDEO)/"#,
+        // 佳能 R5 Mark II / R6 Mark III 起：MP4 在 XFVC、RAW 在 CRM，DCIM 里只有照片。
+        #"^(XFVC|CRM)/REEL_"#,
+        // 佳能 XF-AVC 摄像机。
+        #"^CONTENTS/CLIPS"#,
+        // 适马 fp 的 MOV（A001_001_20220725.MOV）；CinemaDNG 在它下面的子文件夹里，见 plan。
+        #"^CINEMA/[A-Z]\d{3}_\d{3}[^/]*\.MOV$"#,
+    ].joined(separator: "|")
+    /// 上面那些位置（和 P2）在卡根目录下的头一级：整个看完。其余文件夹只看个大概（elsewhereBudget）。
+    static let cameraTopFolders: Set<String> = [
+        "PRIVATE", "M4ROOT", "XDROOT", "AVCHD", "MP_ROOT", "BPAV", "SD_VIDEO", "XFVC", "CRM", "CONTENTS", "CINEMA",
+    ]
+    /// 没有 DCIM、只录视频的卡靠这些认（相对卡根目录）。只收一看就是相机建的：CRM、CINEMA 这种名字普通硬盘上也会有。
+    static let videoCardMarkers = [
+        "PRIVATE/M4ROOT", "PRIVATE/XDROOT", "PRIVATE/AVCHD", "M4ROOT/CLIP", "XDROOT/Clip", "AVCHD/BDMV", "MP_ROOT",
+        "SD_VIDEO", "BPAV/CLPR", "XFVC", "CONTENTS/CLIPS001", "CONTENTS/VIDEO",
+    ]
+    /// 不认识的文件夹一共最多看这么多项、往下 4 层：够在相机卡上发现「别处还有视频」，又不会把当成卡的 4TB 外置硬盘翻一遍。
+    static let elsewhereBudget = 5_000
     static let ledgerFileName = "import_ledger.json"
     /// 空间余量：导完系统盘至少还剩 1 GB。
     static let spaceMargin: Int64 = 1 << 30
@@ -94,9 +120,11 @@ enum CardImporter {
         var renamedExample: String?
         /// 目标里的「视频」不是文件夹（是个文件 / 替身）：视频放不进去，照片照常导。
         var folderIssue: String?
-        /// DCIM 以外的视频：个数和一个例子（相对卡根目录的路径）。不导。
+        /// 卡上不导的视频（P2、CinemaDNG 要整个文件夹一起拷；不认识的位置上的）：个数和一个例子（相对卡根目录的路径）。
         var outsideCount = 0
         var outsideExample: String?
+        /// 它们在卡根目录下的哪几个文件夹里：提醒要点名整个拷（P2 只拷 VIDEO 就没声音了）。
+        var outsideTops: [String] = []
 
         var bytes: Int64 { copies.reduce(0) { $0 + $1.size } }
         /// 关着「视频也导入」、没导的视频（个）。
@@ -137,7 +165,7 @@ enum CardImporter {
         let unconfirmedHalves: Int
         /// 目标里同主名只有另一类、文件头确认是同一帧（RAW、JPG 分卡存的另一张卡）：补在旁边、不改名（张）。
         let pairedShots: Int
-        /// DCIM 里的视频（个，导过的也算）。
+        /// 卡上能导的视频（个，导过的也算）。
         let videoCount: Int
         let videos: VideoPlan
         /// 不是照片、不是视频、也不是相机配套小文件的（录音备注、不认识的格式）：个数和几个例子。
@@ -238,10 +266,11 @@ enum CardImporter {
         var copiedBytes: Int64 = 0
         /// 照片那一半都走完了（后面只剩视频）：视频导到一半停了，照片照样能打开、分析。
         var photosDone = false
-        /// 关着「视频也导入」、没导的视频；DCIM 以外、不导的视频和一个例子（都照搬计划）。
+        /// 关着「视频也导入」、没导的视频；导不了的视频和一个例子（都照搬计划）。
         var videosLeftOut = 0
         var videosOutside = 0
         var videosOutsideExample: String?
+        var videosOutsideTops: [String] = []
         /// 和「视频」里别的文件重名、改了名的视频（个）和一个例子。
         var renamedVideos = 0
         var renamedVideoExample: String?
@@ -385,14 +414,19 @@ enum CardImporter {
     // MARK: 找卡
 
     /// 这个宗卷是相机存储卡吗：卷像存储卡（CardVolumeFacts.media：可移除 / 可推出，或者外接的固定磁盘 —— CFexpress
-    /// 读卡器就这样报）、根目录有 DCIM 文件夹。
-    /// 插上任何盘（Time Machine 备份盘、网络共享、DMG）都会收到挂载通知，别去扫 4TB 的备份盘：先看卷属性，像卡才去看 DCIM。
+    /// 读卡器就这样报）、根目录有 DCIM 文件夹，或者有相机录视频建的文件夹（只录视频的卡可以没有 DCIM）。
+    /// 插上任何盘（Time Machine 备份盘、网络共享、DMG）都会收到挂载通知，别去扫 4TB 的备份盘：先看卷属性，像卡才去看这几个文件夹。
     /// 第一次访问可移除宗卷会弹系统授权框 —— 别在主线程上调。
     static func cardVolume(at root: URL) -> Volume? {
         guard let facts = volumeFactsOverride?(root) ?? volumeFacts(of: root), facts.media == .possible else { return nil }
-        guard isDirectory(root.appendingPathComponent("DCIM")) else { return nil }
+        guard hasCameraFolders(root) else { return nil }
         let uuid = (try? root.resourceValues(forKeys: [.volumeUUIDStringKey]))?.volumeUUIDString
         return Volume(root: root, name: facts.name ?? root.lastPathComponent, uuid: uuid)
+    }
+
+    /// 根目录下有相机建的文件夹：DCIM，或者 videoCardMarkers 里的一个。
+    static func hasCameraFolders(_ root: URL) -> Bool {
+        (["DCIM"] + videoCardMarkers).contains { isDirectory(root.appendingPathComponent($0)) }
     }
 
     /// 有插着的、像存储卡的盘（和 cardVolume 同一条），但系统不让读（「隐私与安全性 › 文件与文件夹 › 可移除的宗卷」没开）——
@@ -466,7 +500,9 @@ enum CardImporter {
                      progress: ((String) -> Void)? = nil) throws -> Plan {
         let fm = FileManager.default
         let dcim = source.appendingPathComponent("DCIM")
-        let scanRoot = isDirectory(dcim) ? dcim : source
+        // 照片只在 DCIM 里找；不是卡（没有相机建的文件夹）就把它当普通文件夹，整个看。
+        let isCard = hasCameraFolders(source)
+        let scanRoot: URL? = isDirectory(dcim) ? dcim : (isCard ? nil : source)
         let keys: [URLResourceKey] = [.isRegularFileKey, .isDirectoryKey, .fileSizeKey,
                                       .contentModificationDateKey, .creationDateKey]
         // 不用 .skipsHiddenFiles：它也会跳过带「隐藏」标记的文件 —— FAT 卡上的隐藏属性（比如尼康的
@@ -478,77 +514,128 @@ enum CardImporter {
             let path = url.standardizedFileURL.path
             return path.hasPrefix(root + "/") ? String(path.dropFirst(root.count + 1)) : url.lastPathComponent
         }
-        guard let enumerator = fm.enumerator(at: scanRoot, includingPropertiesForKeys: keys,
-                                             options: [.skipsPackageDescendants],
-                                             errorHandler: { url, error in
-                                                 if firstError == nil { firstError = error }
-                                                 let rel = relative(url)
-                                                 if !problems.contains(rel) { problems.append(rel) }
-                                                 return true
-                                             }) else {
-            throw ImportError.unreadable(scanRoot.path)
+        func readError(_ url: URL, _ error: Error) -> Bool {
+            if firstError == nil { firstError = error }
+            let rel = relative(url)
+            if !problems.contains(rel) { problems.append(rel) }
+            return true
         }
         var files: [CardFile] = []
         var videoFiles: [CardFile] = []
         var others: [String] = []
-        for case let url as URL in enumerator {
-            if cancel?.isSet == true { throw ImportError.cancelled }
-            let name = url.lastPathComponent
-            let v = try? url.resourceValues(forKeys: Set(keys))
-            if name.hasPrefix(".") {
-                if v?.isDirectory == true { enumerator.skipDescendants() }
-                continue
+        // 只录视频的卡（没有 DCIM）不扫这一遍：M4ROOT/THMBNL 里的缩略图会被当成照片。
+        if let scanRoot {
+            // 卡上不跳「包」：装了 RED 的软件以后 .RDC 文件夹可能被系统当成一个包，里面的视频会不声不响地漏掉。
+            guard let enumerator = fm.enumerator(at: scanRoot, includingPropertiesForKeys: keys,
+                                                 options: isCard ? [] : [.skipsPackageDescendants],
+                                                 errorHandler: readError) else {
+                throw ImportError.unreadable(scanRoot.path)
             }
-            // 读不出属性（卡不稳）：记成读不出来的地方，别不吭声地少一张。
-            guard let v else {
+            for case let url as URL in enumerator {
+                if cancel?.isSet == true { throw ImportError.cancelled }
+                let name = url.lastPathComponent
+                let v = try? url.resourceValues(forKeys: Set(keys))
+                if name.hasPrefix(".") {
+                    if v?.isDirectory == true { enumerator.skipDescendants() }
+                    continue
+                }
+                // 读不出属性（卡不稳）：记成读不出来的地方，别不吭声地少一张。
+                guard let v else {
+                    let rel = relative(url)
+                    if !problems.contains(rel) { problems.append(rel) }
+                    continue
+                }
+                guard v.isRegularFile == true else { continue }
+                let ext = url.pathExtension.lowercased()
+                if photoExtensions.contains(ext) {
+                    files.append(CardFile(url: url, name: name, ext: url.pathExtension, size: Int64(v.fileSize ?? 0),
+                                          modified: v.contentModificationDate, created: v.creationDate))
+                } else if videoExtensions.contains(ext) {
+                    videoFiles.append(CardFile(url: url, name: name, ext: url.pathExtension, size: Int64(v.fileSize ?? 0),
+                                               modified: v.contentModificationDate, created: v.creationDate))
+                } else if !sidecarExtensions.contains(ext) {
+                    others.append(name)
+                }
+            }
+        }
+
+        var videoPlan = VideoPlan()
+        videoPlan.included = includeVideos
+        func leaveOnCard(_ rel: String) {
+            videoPlan.outsideCount += 1
+            if videoPlan.outsideExample == nil { videoPlan.outsideExample = rel }
+            let top = String(rel.prefix { $0 != "/" })
+            if !videoPlan.outsideTops.contains(top) { videoPlan.outsideTops.append(top) }
+        }
+        // DCIM 以外的视频：相机放视频的位置上的照导，别的只数。照片不在这里找 —— 这些文件夹里的图都是视频缩略图。
+        // （不是卡、没有相机文件夹时 scanRoot 就是它自己，上面已经全看过了。）
+        if isCard {
+            var budget = elsewhereBudget
+            var frameFolders: Set<String> = []
+            /// 一个文件：能导的收进 videoFiles，导不了的记一笔。
+            func take(_ url: URL) {
                 let rel = relative(url)
-                if !problems.contains(rel) { problems.append(rel) }
-                continue
+                let ext = url.pathExtension.lowercased()
+                // CinemaDNG：一帧一个 DNG，一个文件夹是一段 —— 摊进「视频」就散了。
+                if ext == "dng", rel.range(of: #"^CINEMA/[^/]+/[^/]+$"#, options: [.regularExpression, .caseInsensitive]) != nil {
+                    let folder = (rel as NSString).deletingLastPathComponent
+                    if frameFolders.insert(folder).inserted { leaveOnCard(folder) }
+                    return
+                }
+                guard videoExtensions.contains(ext) else { return }
+                // 松下 P2：声音单独存成 MXF，一段只按画面数一次。
+                if rel.range(of: "^CONTENTS/(AUDIO|PROXY|VOICE)/", options: [.regularExpression, .caseInsensitive]) != nil { return }
+                guard let v = try? url.resourceValues(forKeys: Set(keys)) else {
+                    if !problems.contains(rel) { problems.append(rel) }
+                    return
+                }
+                guard v.isRegularFile == true else { return }
+                guard rel.range(of: cameraVideoPaths, options: [.regularExpression, .caseInsensitive]) != nil else {
+                    leaveOnCard(rel)
+                    return
+                }
+                videoFiles.append(CardFile(url: url, name: url.lastPathComponent, ext: url.pathExtension,
+                                           size: Int64(v.fileSize ?? 0), modified: v.contentModificationDate,
+                                           created: v.creationDate))
             }
-            guard v.isRegularFile == true else { continue }
-            let ext = url.pathExtension.lowercased()
-            if photoExtensions.contains(ext) {
-                files.append(CardFile(url: url, name: name, ext: url.pathExtension, size: Int64(v.fileSize ?? 0),
-                                      modified: v.contentModificationDate, created: v.creationDate))
-            } else if videoExtensions.contains(ext) {
-                videoFiles.append(CardFile(url: url, name: name, ext: url.pathExtension, size: Int64(v.fileSize ?? 0),
-                                           modified: v.contentModificationDate, created: v.creationDate))
-            } else if !sidecarExtensions.contains(ext) {
-                others.append(name)
+            var tops: [URL] = []
+            do {
+                tops = try fm.contentsOfDirectory(at: source, includingPropertiesForKeys: [.isDirectoryKey])
+            } catch {
+                _ = readError(source, error)
+            }
+            for top in tops.sorted(by: { $0.path < $1.path }) where !top.lastPathComponent.hasPrefix(".") {
+                let topName = top.lastPathComponent.uppercased()
+                if ["DCIM", "$RECYCLE.BIN", "SYSTEM VOLUME INFORMATION"].contains(topName) { continue }
+                guard (try? top.resourceValues(forKeys: [.isDirectoryKey]))?.isDirectory == true else {
+                    take(top)
+                    continue
+                }
+                let camera = cameraTopFolders.contains(topName)
+                let walker = fm.enumerator(at: top, includingPropertiesForKeys: [.isRegularFileKey], options: [],
+                                           errorHandler: readError)
+                while let url = walker?.nextObject() as? URL {
+                    if cancel?.isSet == true { throw ImportError.cancelled }
+                    if !camera {
+                        budget -= 1
+                        if budget < 0 { break }
+                    }
+                    if url.lastPathComponent.hasPrefix(".") {
+                        if url.hasDirectoryPath { walker?.skipDescendants() }
+                    } else if url.hasDirectoryPath {
+                        // SUB = 索尼的低码率代理，原片就在旁边的 CLIP 里，和 DCIM 里的 LRV 一样不算。
+                        let proxies = camera && relative(url).range(of: "(M4ROOT|XDROOT)/SUB$",
+                                                                    options: [.regularExpression, .caseInsensitive]) != nil
+                        if proxies || (!camera && (walker?.level ?? 0) >= 4) { walker?.skipDescendants() }
+                    } else {
+                        take(url)
+                    }
+                }
             }
         }
         // 一个文件都没读到、又出了错：多半整张卡读不了（没给权限），整个报错。读到了一部分就照常出计划，
         // 读不出来的地方记在 scanProblems 里，确认框和导完都要提醒。
         if files.isEmpty, videoFiles.isEmpty, let firstError { throw firstError }
-
-        var videoPlan = VideoPlan()
-        videoPlan.included = includeVideos
-        // DCIM 以外的视频：只数（source 不是卡根、没有 DCIM 时 scanRoot 就是它自己，上面已经全看过了）。
-        if scanRoot != source {
-            for rootName in outsideVideoRoots {
-                let root = source.appendingPathComponent(rootName, isDirectory: true)
-                guard isDirectory(root) else { continue }
-                let walker = fm.enumerator(at: root, includingPropertiesForKeys: [.isRegularFileKey],
-                                           options: [], errorHandler: { url, _ in
-                                               let rel = relative(url)
-                                               if !problems.contains(rel) { problems.append(rel) }
-                                               return true
-                                           })
-                while let url = walker?.nextObject() as? URL {
-                    if cancel?.isSet == true { throw ImportError.cancelled }
-                    let name = url.lastPathComponent
-                    // SUB = 索尼的低码率代理，和 DCIM 里的 LRV 一样不算。
-                    if name.hasPrefix(".") || name.uppercased() == "SUB" {
-                        if url.hasDirectoryPath { walker?.skipDescendants() }
-                        continue
-                    }
-                    guard videoExtensions.contains(url.pathExtension.lowercased()),
-                          (try? url.resourceValues(forKeys: [.isRegularFileKey]))?.isRegularFile == true else { continue }
-                    videoPlan.outsideCount += 1
-                    if videoPlan.outsideExample == nil { videoPlan.outsideExample = relative(url) }
-                }
-            }
-        }
 
         // 目标文件夹现有的文件，按「第一个点之前」分桶，查某个名字有没有被占用。
         var destIndex: [String: [URL]] = [:]
@@ -967,6 +1054,7 @@ enum CardImporter {
         outcome.videosLeftOut = plan.videos.leftOut
         outcome.videosOutside = plan.videos.outsideCount
         outcome.videosOutsideExample = plan.videos.outsideExample
+        outcome.videosOutsideTops = plan.videos.outsideTops
         func finish() -> Outcome {
             var done = outcome
             done.elapsed = Date().timeIntervalSince(start)
@@ -1593,7 +1681,7 @@ extension CardImporter.Plan {
         return free >= photoBytes * copiesOnDisk + CardImporter.spaceMargin
     }
 
-    /// 「DCIM 以外还有 2 个视频不会导入（如 PRIVATE/M4ROOT/CLIP/C0001.MP4）」
+    /// 「卡上还有 2 个视频导不了（如 CONTENTS/VIDEO/0001AB.MXF）」
     var outsideVideosText: String? {
         CardImporter.outsideVideosText(videos.outsideCount, videos.outsideExample)
     }
@@ -1616,7 +1704,13 @@ extension CardImporter {
     static func outsideVideosText(_ count: Int, _ example: String?) -> String? {
         guard count > 0 else { return nil }
         let shown = example.map { "（如 \($0)）" } ?? ""
-        return "DCIM 以外还有 \(count) 个视频不会导入\(shown)"
+        return "卡上还有 \(count) 个视频导不了\(shown)"
+    }
+
+    /// 「自己把「CONTENTS」「CINEMA」整个从卡上拷出来」
+    static func copyWholeText(_ tops: [String]) -> String {
+        let shown = tops.prefix(4).map { "「\($0)」" }.joined() + (tops.count > 4 ? " 等 \(tops.count) 处" : "")
+        return "自己把\(shown)整个从卡上拷出来"
     }
 }
 
@@ -1716,9 +1810,9 @@ extension CardImporter.Outcome {
         if let backupHint { parts.append(backupHint) }
         // 改了名不是「先别格式化」的理由（照片都好好导进来了），只照实说一句。
         let info = [renamedText, renamedVideosText].compactMap { $0 }
-        // DCIM 以外的视频：再插一次也不会导，不能混进下面「再插一次会只补没导的」那句，单独说。取消了也要说。
+        // 导不了的视频：再插一次也不会导，不能混进下面「再插一次会只补没导的」那句，单独说。取消了也要说。
         let outside = CardImporter.outsideVideosText(videosOutside, videosOutsideExample)
-            .map { $0 + "，先别格式化，自己从卡上拷出来" }
+            .map { $0 + "，先别格式化，" + CardImporter.copyWholeText(videosOutsideTops) }
         if parts.isEmpty {
             var lines: [String] = info
             if let outside { lines.append(outside) }
@@ -2116,7 +2210,7 @@ enum CardImportCLI {
             if let issue = videos.folderIssue { line += " · " + issue }
             lines.append(line)
         }
-        if let outside = plan.outsideVideosText { lines.append("卡上其他地方：\(outside)") }
+        if let outside = plan.outsideVideosText { lines.append("导不了的视频：\(outside)") }
         if plan.photosAloneFit { lines.append("光照片放得下，视频放不下") }
         if plan.pairedShots > 0 || plan.unconfirmedHalves > 0 {
             lines.append("RAW/JPG 配对：补成一对 \(plan.pairedShots) 张 · 认不准没配 \(plan.unconfirmedHalves) 张")

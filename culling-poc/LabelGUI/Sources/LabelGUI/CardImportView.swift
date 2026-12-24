@@ -110,7 +110,7 @@ final class CardImportCenter: ObservableObject {
                     if denied {
                         self.store?.lastError = "插着的卡读不了：系统设置 › 隐私与安全性 › 文件与文件夹 › 选片工具 › 打开「可移除的宗卷」"
                     } else if manual {
-                        self.store?.lastError = "没找到相机存储卡（插上之后根目录要有 DCIM 文件夹）"
+                        self.store?.lastError = "没找到相机存储卡（插上之后根目录要有 DCIM，或者相机录视频建的文件夹，如 PRIVATE、XFVC）"
                     }
                     return
                 }
@@ -464,7 +464,7 @@ struct CardImportSheet: View {
             return plan.copies.isEmpty ? "要把视频导入到这台电脑吗？" : "要把照片和视频导入到这台电脑吗？"
         }
         if let backup = plan.backup, backup.fileCount > 0 { return "都导进来了，备份里还缺 \(backup.fileCount) 个文件" }
-        if plan.cardFiles == 0 && plan.videoCount == 0 { return "卡上没有照片和视频" }
+        if plan.cardFiles == 0 && plan.videoCount == 0 { return "卡上没有能导入的照片和视频" }
         if plan.videos.leftOut > 0 { return plan.cardFiles == 0 ? "卡上只有视频，现在不导视频" : "没有新照片，现在不导视频" }
         return hasImported(plan) ? "这张卡上的都导入过了" : "这些目标文件夹里都已经有了"
     }
@@ -687,10 +687,10 @@ struct CardImportSheet: View {
             }
             .font(.callout)
         }
-        // DCIM 以外的视频不导：和读不出来的一样用橙色放前面 —— 看着像全导进来了，一格式化就没了。
+        // 导不了的视频（P2、CinemaDNG、不认识的位置）：和读不出来的一样用橙色放前面 —— 看着像全导进来了，一格式化就没了。
         if let outside = plan.outsideVideosText {
             Label {
-                Text(outside + "。格式化之前自己从卡上拷出来").fixedSize(horizontal: false, vertical: true)
+                Text(outside + "。格式化之前" + CardImporter.copyWholeText(plan.videos.outsideTops)).fixedSize(horizontal: false, vertical: true)
             } icon: {
                 Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(AppPalette.warning)
             }
