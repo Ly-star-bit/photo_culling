@@ -31,24 +31,24 @@ enum WhatsNew {
     }
 
     /// 这一版新增的条目（两三条到五条，一条一句话，能「带我去」的都带上）。发下一版时整张换掉、version 跟着改。
-    /// 1.34.0 的 Release 没发出来，视频导入那两条也放在这一版。最后两条是前面版本的，特意留着：跳着升级的人（1.32 直接到 1.35）只看得到这张表，「重新分析一次」不能漏。
-    static let notes = Notes(version: "1.35.0", entries: [
-        Entry(id: "import-videos",
-              title: "插卡导入，视频也一起导",
-              detail: "视频放进当天文件夹里的「视频」子文件夹。照片先导完再导视频，一样逐个校验、绝不覆盖，开着备份也备份一份。以前只导过照片的卡，再插一次就能补上视频。",
+    /// 最后两条是前面版本的，特意留着：跳着升级的人（1.32 直接到 1.36）只看得到这张表，视频导入和「重新分析一次」不能漏。
+    static let notes = Notes(version: "1.36.0", entries: [
+        Entry(id: "photos-first",
+              title: "照片导完就能看，视频在后台接着导",
+              detail: "以前要等视频也导完才打开、才开始分析。现在照片一到就打开，视频在批量页底下另有一条进度，可以单独停下。",
               destination: .batch),
-        Entry(id: "import-videos-toggle",
-              title: "不想导视频可以关掉",
-              detail: "导入框里的「视频也导入」，会记住你的选择。视频太大放不下、光照片放得下时，会提示你关掉它。",
+        Entry(id: "safe-to-format",
+              title: "能不能格式化，直接告诉你",
+              detail: "照片和视频都导完、核对过、没有落下的，会说「可以格式化了」，旁边就能推出存储卡；有没导的就列出来。导入框里勾上「导完推出存储卡」，以后自动推出。",
               destination: nil),
-        Entry(id: "videos-every-camera",
-              title: "各家相机的视频都认",
-              detail: "索尼（PRIVATE、M4ROOT）、佳能新机（XFVC、CRM）、AVCHD 等放在 DCIM 以外的视频，还有尼康 N-RAW、GoPro MAX、大疆 Osmo 360，都放进同一个「视频」文件夹。松下 P2 和 CinemaDNG 要整个文件夹一起拷，不导，会提醒你先别格式化。",
+        Entry(id: "verify-from-disk",
+              title: "核对时真的从盘上重读",
+              detail: "以前写完马上重读，读到的多半是内存里那一份。现在读的是盘上的，读卡和核对同时进行。每次导入还留一份清单（文件、大小、SHA-256），在文件夹菜单「看导入清单」。",
               destination: nil),
-        Entry(id: "cfexpress",
-              title: "CFexpress 卡认得出来了（1.33.1 起）",
-              detail: "不少读卡器把 CFB 卡报成外接固定磁盘，以前插上没反应，直接打开卡上的文件夹时写保护也不起作用。",
-              destination: nil),
+        Entry(id: "import-videos",
+              title: "插卡导入，视频也一起导（1.35 起）",
+              detail: "索尼、佳能、尼康、富士、松下、GoPro、大疆等各家的视频，都放进当天文件夹里的「视频」。以前只导过照片的卡，再插一次就能补上。",
+              destination: .batch),
         Entry(id: "reanalyze-once",
               title: "从 1.32 或更早升上来：老场次重新分析一次",
               detail: "1.33 起判虚焦、闭眼、曝光、人脸质量的算法都改了。打开以前分析过的拍摄点「重新分析」，整场重算一次；改判过的、客户选中的都保留。已经重新分析过的不用再来。",
