@@ -31,8 +31,8 @@ enum WhatsNew {
     }
 
     /// 这一版新增的条目（两三条到五条，一条一句话，能「带我去」的都带上）。发下一版时整张换掉、version 跟着改。
-    /// 最后两条是前面版本的，特意留着：跳着升级的人（1.32 直接到 1.34）只看得到这张表，「重新分析一次」不能漏。
-    static let notes = Notes(version: "1.34.0", entries: [
+    /// 1.34.0 的 Release 没发出来，视频导入那两条也放在这一版。最后两条是前面版本的，特意留着：跳着升级的人（1.32 直接到 1.35）只看得到这张表，「重新分析一次」不能漏。
+    static let notes = Notes(version: "1.35.0", entries: [
         Entry(id: "import-videos",
               title: "插卡导入，视频也一起导",
               detail: "视频放进当天文件夹里的「视频」子文件夹。照片先导完再导视频，一样逐个校验、绝不覆盖，开着备份也备份一份。以前只导过照片的卡，再插一次就能补上视频。",
@@ -41,9 +41,9 @@ enum WhatsNew {
               title: "不想导视频可以关掉",
               detail: "导入框里的「视频也导入」，会记住你的选择。视频太大放不下、光照片放得下时，会提示你关掉它。",
               destination: nil),
-        Entry(id: "videos-outside-dcim",
-              title: "DCIM 以外的视频会提醒你",
-              detail: "只导 DCIM 里的视频。PRIVATE 等几个相机常用的文件夹里还有视频时，导之前和导完都会提醒：先别格式化，自己拷出来。别的位置不会查，格式化前请自己确认。",
+        Entry(id: "videos-every-camera",
+              title: "各家相机的视频都认",
+              detail: "索尼（PRIVATE、M4ROOT）、佳能新机（XFVC、CRM）、AVCHD 等放在 DCIM 以外的视频，还有尼康 N-RAW、GoPro MAX、大疆 Osmo 360，都放进同一个「视频」文件夹。松下 P2 和 CinemaDNG 要整个文件夹一起拷，不导，会提醒你先别格式化。",
               destination: nil),
         Entry(id: "cfexpress",
               title: "CFexpress 卡认得出来了（1.33.1 起）",
