@@ -155,7 +155,7 @@ check("已取消导入" in r.stdout, "取消了")
 leftovers = [f for f in os.listdir(D3) if f.startswith(".")] if os.path.isdir(D3) else []
 check(leftovers == [], f"没有残留的 .part（{leftovers}）")
 check(listing(D3) == [], f"大文件中途取消 → 目标里什么都没有（{listing(D3)}）")
-r = run(DATA3, D3, "--cancel-after", "3")
+r = run(DATA3, D3, "--cancel-after", "3", "--serial")
 check(len(listing(D3)) == 3, f"导 3 个就取消 → 目标里 3 个（{listing(D3)}）")
 ledger3 = json.load(open(os.path.join(DATA3, "import_ledger.json")))["entries"]
 check(len(ledger3) == 3, f"账本 3 条（实际 {len(ledger3)}）")
@@ -868,7 +868,7 @@ os.makedirs(broot)
 data_b8 = os.path.join(WORK, "data_b8")
 bdest = os.path.join(broot, "dest_b8")
 # 字节按主目标、备份一起数：IMG_0001.CR3 50 万 + 它的备份 50 万 + IMG_0001.JPG 12 万 = 112 万，再多一个字节就落在 JPG 的备份上。
-r = run_card_env(bcard, data_b8, d, {}, "--backup", broot, "--cancel-at-bytes", str(1_120_001))
+r = run_card_env(bcard, data_b8, d, {}, "--backup", broot, "--serial", "--cancel-at-bytes", str(1_120_001))
 check("已取消导入" in r.stdout and listing(d) == ["IMG_0001.CR3", "IMG_0001.JPG"] and listing(bdest) == ["IMG_0001.CR3"],
       f"取消时 JPG 主目标那份写成了、备份没写成（{listing(d)} / {listing(bdest)}）")
 check(hidden(d) == [] and hidden(bdest) == [], "两边都没有残留的 .part")
@@ -877,7 +877,7 @@ check(len(dests_b8) == 1 and dests_b8[0].endswith("IMG_0001.CR3"), f"账本只�
 r = run_card_env(bcard, data_b8, d, {}, "--backup", broot, "--plan-only")
 check("补备份 1 个" in r.stdout and "要导入：1 张" in r.stdout, "再插一次：从主目标补备份 1 个（IMG_0001.JPG）、导剩下的 1 张")
 # 这次取消落在补备份那一步（IMG_0002 两份 124 万字节之后）：补备份的那个也不该先记进账本。
-r = run_card_env(bcard, data_b8, d, {}, "--backup", broot, "--cancel-at-bytes", str(1_240_001))
+r = run_card_env(bcard, data_b8, d, {}, "--backup", broot, "--serial", "--cancel-at-bytes", str(1_240_001))
 check("已取消导入" in r.stdout and "IMG_0001.JPG" not in listing(bdest) and len(listing(bdest)) == 3,
       f"取消落在补备份上：IMG_0002 两份都齐，IMG_0001.JPG 的备份没写成（{listing(bdest)}）")
 check(not any(x.endswith("IMG_0001.JPG") for x in ledger_dests(data_b8)), "补备份没写成的 IMG_0001.JPG 还是没记账本")

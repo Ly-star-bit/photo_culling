@@ -11,8 +11,8 @@ import Darwin
 // 2. 目标里绝不覆盖。目标文件夹里同名（不分大小写）已经是别的照片 → 整组（同一文件夹里同名的
 //    RAW+JPG）一起换名（_2、_3…），RAW+JPG 还配得上；复制时也按整张看：计划之后目标里冒出同名文件，
 //    整张跳过（不拆开）；最后一步用 renamex_np(RENAME_EXCL)，目标已存在就失败，算第二道闸。
-// 3. 先写隐藏的 `.名字.part`，大小对上、重新读一遍的 SHA-256 和读卡时算的对上，再改成正式名字；
-//    取消 / 出错删掉 .part（前面带点，分析扫描也看不到它）。
+// 3. 先写隐藏的 `.名字.part`，大小对上、**从盘上**重新读一遍的 SHA-256 和读卡时算的对上，再改成正式名字；
+//    取消 / 出错删掉 .part（前面带点，分析扫描也看不到它）。读写都绕过系统缓存，两步怎么交叠见 CardCopyPipeline.swift。
 // 4. 开始前查空间，不够就不开始，不会导一半把盘写满。
 // 5. 「目标里已经有了」要整份逐字节一样才算（大小、头尾指纹只是先筛）—— 中间坏了一块的旧副本
 //    不能顶替卡上的原片。
@@ -252,6 +252,17 @@ enum CardImporter {
         let shots: Int
     }
 
+    /// 导进来的一个文件：从哪来、到哪去、整份的 SHA-256。
+    struct Record {
+        let source: String
+        let target: String
+        let size: Int64
+        let sha256: String
+        let at: Date
+        /// 第二份备份也写成了。
+        var backedUp = false
+    }
+
     struct Failure {
         let name: String
         let reason: String
@@ -295,6 +306,10 @@ enum CardImporter {
         var backupConflicts = 0
         /// 这次导到的文件夹（补备份要导回这里 —— 提醒里写出来）。
         var destination: URL?
+        /// 导进来的每一个文件（导入清单，ImportManifest）。
+        var records: [Record] = []
+        /// 导入清单写到了哪（一个都没导进来、写不了 = nil）。
+        var manifest: URL?
         var elapsed: TimeInterval = 0
     }
 
@@ -1042,7 +1057,7 @@ enum CardImporter {
     /// 有第二份备份时，主目标的每个文件校验过就从主目标那份再写一份到备份盘；备份出问题只停备份、照实报。
     /// `backupFault`：测试用（第 N 次备份当成这个错误），平常不传。
     static func execute(_ plan: Plan, ledgerURL: URL, cancel: AnalysisEngine.CancelFlag,
-                        progressInterval: TimeInterval = 0.1,
+                        progressInterval: TimeInterval = 0.1, overlap: Int = 3,
                         backupFault: ((Int) -> ImportError?)? = nil,
                         progress: @escaping (Int, Int64) -> Void) -> Outcome {
         let fm = FileManager.default
@@ -1118,9 +1133,11 @@ enum CardImporter {
         var backupVideoStop: String?
         var backupVideoFolderReady = false
 
-        var bytesDone: Int64 = 0
-        var filesDone = 0
-        var lastReport = Date.distantPast
+        let meter = ProgressMeter(interval: progressInterval, report: progress)
+        /// 整个停下来了（盘满、连着失败）：读卡那条线程看到就不再往下读。
+        let halt = AnalysisEngine.CancelFlag()
+        var photosSettled = 0       // 照片这一半走完了几个文件（导进来的、没导成的都算；取消丢掉的不算）
+        var droppedByCancel = false
         var copiedShots: Set<String> = []
         var readFailures = 0, writeFailures = 0
         var lastLedgerSave = Date()
@@ -1158,14 +1175,7 @@ enum CardImporter {
             backupAttempts += 1
             do {
                 if let fault = backupFault?(backupAttempts) { throw fault }
-                _ = try copyOne(copy, into: folder, cancel: cancel) { delta in
-                    bytesDone += delta
-                    let now = Date()
-                    if now.timeIntervalSince(lastReport) >= progressInterval {
-                        lastReport = now
-                        progress(filesDone, bytesDone)
-                    }
-                }
+                _ = try copyOne(copy, into: folder, cancel: cancel, onBytes: meter.add(bytes:))
                 outcome.backupCopiedFiles += 1
                 backupWriteFailures = 0
             } catch ImportError.cancelled {
@@ -1193,51 +1203,76 @@ enum CardImporter {
             return true
         }
 
-        progress(0, 0)
-        shotLoop: for members in shots {
-            let isVideo = members.first?.isVideo == true
-            if isVideo { outcome.photosDone = true }
-            if cancel.isSet { outcome.cancelled = true; break }
-            // 卡被拔了：后面每个都会失败，别刷出几百条错误。
-            if !fm.fileExists(atPath: plan.source.path) {
-                outcome.aborted = "存储卡「\(plan.sourceName)」不见了（被拔掉了？）"
-                break
+        /// 停下，后面的都不导了。
+        func abort(_ why: String) {
+            if outcome.aborted == nil { outcome.aborted = why }
+            halt.set()
+        }
+        /// 一个文件有了结果：记数、隔一会儿存一次账本。
+        func finished(_ copy: Copy) {
+            if !copy.isVideo { photosSettled += 1 }
+            // 最多 20 秒存一次账本：中途崩了，下次也知道哪些已经导过。按文件数存的话，账本几万条
+            // （几 MB）时一次导入要反复写几百 MB。丢几条也无妨：导进同一个文件夹时整份比对照样认得出。
+            if Date().timeIntervalSince(lastLedgerSave) >= 20 {
+                try? ledger.save(to: ledgerURL)
+                lastLedgerSave = Date()
             }
-            if isVideo {
-                if !videoFolderReady {
-                    videoFolderReady = true
-                    videoStop = makeVideoFolder(plan.destination.appendingPathComponent(videoSubfolder, isDirectory: true))
+            meter.addFile()
+        }
+        /// 没导成：记一笔，连着失败多了、盘满了就停。
+        func fail(_ copy: Copy, _ error: Error) {
+            guard let error = error as? ImportError else {
+                outcome.failed.append(Failure(name: copy.originalName, reason: describe(error)))
+                readFailures += 1
+                return
+            }
+            outcome.failed.append(Failure(name: copy.originalName, reason: error.shortReason))
+            switch error {
+            case .diskFull:
+                abort("目标盘满了（\(displayPath(plan.destination))）")
+            case .writeFailed:
+                writeFailures += 1
+                if writeFailures >= 3 { abort("连续 \(writeFailures) 个文件\(error.shortReason)，停下了") }
+            case .readFailed, .verifyFailed, .sizeMismatch:
+                readFailures += 1
+                if readFailures >= 8 { abort("连续 \(readFailures) 个文件读不出来，停下了（存储卡坏了或被拔掉？）") }
+            case .unsafePath:
+                abort(error.shortReason)
+            case .targetExists, .unreadable, .cancelled:
+                break      // 同名冲突不算读卡出错
+            }
+        }
+        /// 后半段（校验、改名、备份、记账），一条线程上按读卡的先后来。上面这些计数、outcome、账本只有它动。
+        func handle(_ event: CopyEvent) {
+            switch event {
+            case .lost:
+                if !halt.isSet { abort("存储卡「\(plan.sourceName)」不见了（被拔掉了？）") }
+            case .skipped(let members, let why):
+                if halt.isSet { return }
+                for m in members {
+                    outcome.failed.append(Failure(name: m.originalName, reason: why))
+                    finished(m)
                 }
-                if let why = videoStop {
-                    for m in members { outcome.failed.append(Failure(name: m.originalName, reason: why)) }
-                    filesDone += members.count
-                    progress(filesDone, bytesDone)
-                    continue
+            case .failed(let copy, let error):
+                if halt.isSet { return }
+                fail(copy, error)
+                if !halt.isSet { finished(copy) }
+            case .staged(let staged):
+                let copy = staged.copy
+                let toBackup = backupStop == nil && plan.backup?.afterPrimary.contains(copy.target.path) == true
+                // 取消了：已经整份拷完的小文件花不到一秒就能校验完，留下；几 GB 的、还要再写一份备份的不等了，下次重导。
+                let small = copy.size <= quickSettleLimit
+                if halt.isSet || (cancel.isSet && (!small || toBackup)) {
+                    discard(staged)
+                    if !halt.isSet { droppedByCancel = true }
+                    return
                 }
-            }
-            // 计划之后目标里冒出了同名文件（同一个文件夹刚导过另一张卡、别的程序写进来）：整张不导，
-            // 也不覆盖 —— 只跳冲突的那一个会把 RAW 和 JPG 拆到两张不同的照片下（审查发现）。
-            // 用 lstat 看（entryExists）：悬空的符号链接 fileExists 看不见，到改名那一步才撞上，就拆开了。
-            if let clash = members.first(where: { entryExists($0.target) }) {
-                let why = "目标里突然有了同名的 \(clash.target.lastPathComponent)，整张没导、没覆盖"
-                for m in members { outcome.failed.append(Failure(name: m.originalName, reason: why)) }
-                filesDone += members.count
-                progress(filesDone, bytesDone)
-                continue
-            }
-            for copy in members {
-                if cancel.isSet { outcome.cancelled = true; break shotLoop }
                 do {
-                    let key = try copyOne(copy, into: copy.folder(in: plan.destination), cancel: cancel) { delta in
-                        bytesDone += delta
-                        let now = Date()
-                        if now.timeIntervalSince(lastReport) >= progressInterval {
-                            lastReport = now
-                            progress(filesDone, bytesDone)
-                        }
-                    }
+                    let done = try settle(staged, cancel: small ? nil : cancel)
                     outcome.copiedFiles += 1
                     outcome.copiedBytes += copy.size
+                    outcome.records.append(Record(source: copy.source.path, target: copy.target.path, size: copy.size,
+                                                  sha256: done.sha256, at: Date()))
                     if copy.isVideo { outcome.copiedVideos += 1 } else { copiedShots.insert(copy.shot) }
                     if copy.isVideo, copy.target.lastPathComponent != copy.originalName {
                         outcome.renamedVideos += 1
@@ -1251,57 +1286,90 @@ enum CardImporter {
                                               .appendingPathComponent(copy.target.lastPathComponent),
                                           size: copy.size, modified: copy.modified, created: copy.created,
                                           originalName: copy.originalName, shot: copy.shot, isVideo: copy.isVideo)
+                        let before = outcome.backupCopiedFiles
                         if !backupOne(second) {
                             // 取消落在这个文件的备份上：主目标那份好好的，第二份没写成 —— 不记账本。下次插卡导进同一个
                             // 文件夹时它算「目标里已经有」，只从主目标补备份（记了的话整张按「导入过」跳过，备份永远缺它）。
-                            outcome.cancelled = true
-                            break shotLoop
+                            droppedByCancel = true
+                            if !copy.isVideo { photosSettled += 1 }
+                            return
                         }
+                        outcome.records[outcome.records.count - 1].backedUp = outcome.backupCopiedFiles > before
                     }
                     // 账本记在备份之后（备份盘满了、拔了这类没写成的照旧记 —— 提醒里叫人补备份；只有取消不记）。
-                    if let key { ledger.record(key, dest: copy.target.path) }
+                    if let key = done.key { ledger.record(key, dest: copy.target.path) }
                 } catch ImportError.cancelled {
-                    outcome.cancelled = true
-                    break shotLoop
-                } catch let error as ImportError {
-                    outcome.failed.append(Failure(name: copy.originalName, reason: error.shortReason))
-                    switch error {
-                    case .diskFull:
-                        outcome.aborted = "目标盘满了（\(displayPath(plan.destination))）"
-                        break shotLoop
-                    case .writeFailed:
-                        writeFailures += 1
-                        if writeFailures >= 3 {
-                            outcome.aborted = "连续 \(writeFailures) 个文件\(error.shortReason)，停下了"
-                            break shotLoop
-                        }
-                    case .readFailed, .verifyFailed, .sizeMismatch:
-                        readFailures += 1
-                        if readFailures >= 8 {
-                            outcome.aborted = "连续 \(readFailures) 个文件读不出来，停下了（存储卡坏了或被拔掉？）"
-                            break shotLoop
-                        }
-                    case .unsafePath:
-                        outcome.aborted = error.shortReason
-                        break shotLoop
-                    case .targetExists, .unreadable, .cancelled:
-                        break      // 同名冲突不算读卡出错
-                    }
+                    droppedByCancel = true
+                    return
                 } catch {
-                    outcome.failed.append(Failure(name: copy.originalName, reason: describe(error)))
-                    readFailures += 1
+                    fail(copy, error)
                 }
-                filesDone += 1
-                // 最多 20 秒存一次账本：中途崩了，下次也知道哪些已经导过。按文件数存的话，账本几万条
-                // （几 MB）时一次导入要反复写几百 MB。丢几条也无妨：导进同一个文件夹时整份比对照样认得出。
-                if Date().timeIntervalSince(lastLedgerSave) >= 20 {
-                    try? ledger.save(to: ledgerURL)
-                    lastLedgerSave = Date()
-                }
-                progress(filesDone, bytesDone)
+                if !halt.isSet { finished(copy) }
             }
         }
-        if !outcome.cancelled && outcome.aborted == nil { outcome.photosDone = true }
+
+        // 前半段（读卡、写 .part）在这条线程上，后半段另一条：校验这一个的时候已经在读下一个。最多攒 overlap 个没校验的；
+        // 0 = 一个做完才读下一个（回归里要钉死先后的那几条用）。
+        progress(0, 0)
+        let line = HandoffQueue<CopyEvent>(limit: overlap)
+        let settling = DispatchGroup()
+        DispatchQueue.global(qos: .userInitiated).async(group: settling) {
+            while let event = line.next() {
+                handle(event)
+                line.finishOne()
+            }
+        }
+        func hand(_ event: CopyEvent) {
+            line.push(event)
+            if overlap == 0 { line.waitUntilIdle() }
+        }
+        var cutShort = false
+        shotLoop: for members in shots {
+            let isVideo = members.first?.isVideo == true
+            if cancel.isSet { cutShort = true; break }
+            if halt.isSet { break }
+            // 卡被拔了：后面每个都会失败，别刷出几百条错误。
+            if !fm.fileExists(atPath: plan.source.path) {
+                hand(.lost)
+                break
+            }
+            if isVideo {
+                if !videoFolderReady {
+                    videoFolderReady = true
+                    videoStop = makeVideoFolder(plan.destination.appendingPathComponent(videoSubfolder, isDirectory: true))
+                }
+                if let why = videoStop {
+                    hand(.skipped(members, why))
+                    continue
+                }
+            }
+            // 计划之后目标里冒出了同名文件（同一个文件夹刚导过另一张卡、别的程序写进来）：整张不导，
+            // 也不覆盖 —— 只跳冲突的那一个会把 RAW 和 JPG 拆到两张不同的照片下（审查发现）。
+            // 用 lstat 看（entryExists）：悬空的符号链接 fileExists 看不见，到改名那一步才撞上，就拆开了。
+            if let clash = members.first(where: { entryExists($0.target) }) {
+                hand(.skipped(members, "目标里突然有了同名的 \(clash.target.lastPathComponent)，整张没导、没覆盖"))
+                continue
+            }
+            for copy in members {
+                if cancel.isSet { cutShort = true; break shotLoop }
+                if halt.isSet { break shotLoop }
+                do {
+                    hand(.staged(try stage(copy, into: copy.folder(in: plan.destination), cancel: cancel,
+                                           onBytes: meter.add(bytes:))))
+                } catch ImportError.cancelled {
+                    cutShort = true
+                    break shotLoop
+                } catch {
+                    hand(.failed(copy, error))
+                }
+            }
+        }
+        line.close()
+        settling.wait()
+        // 从这里起又只有这一条线程了。
+        outcome.cancelled = outcome.aborted == nil && (cutShort || droppedByCancel)
+        // 照片一个不落地走完了（后面只剩视频）：视频停在半路，照片照样能打开、分析。
+        outcome.photosDone = photosSettled == plan.copies.count
         // 主目标里早就有、备份里还没有的：从主目标那份补到备份（不读卡）。
         if !outcome.cancelled, let backup = plan.backup {
             for copy in backup.fromPrimary {
@@ -1332,8 +1400,61 @@ enum CardImporter {
         }
         outcome.renamedShots = renamed.count
         outcome.renamedExample = renamed.values.sorted().first
-        progress(filesDone, bytesDone)
+        releaseCopyBuffers()
+        outcome.manifest = ImportManifest.write(outcome.records, card: plan.sourceName, dataDir: ledgerURL.deletingLastPathComponent())
+        meter.report()
         return finish()
+    }
+
+    /// 取消以后还值得花时间校验完的大小（内置盘、移动 SSD 上都在一秒上下）。
+    private static let quickSettleLimit: Int64 = 256 << 20
+
+    /// 读卡那条线程交给后半段的一件事。
+    private enum CopyEvent {
+        case staged(Staged)
+        case failed(Copy, Error)
+        /// 整张没导（目标里冒出同名的、「视频」文件夹建不了）：不算读卡 / 写盘出错。
+        case skipped([Copy], String)
+        /// 卡不见了。
+        case lost
+    }
+
+    /// 进度：字节从读卡那条线程来，文件数从校验那条来，报的时候一次一个。
+    private final class ProgressMeter: @unchecked Sendable {
+        private let lock = NSLock()
+        private let interval: TimeInterval
+        private let callback: (Int, Int64) -> Void
+        private var bytes: Int64 = 0
+        private var files = 0
+        private var last = Date.distantPast
+
+        init(interval: TimeInterval, report: @escaping (Int, Int64) -> Void) {
+            self.interval = interval
+            callback = report
+        }
+
+        func add(bytes delta: Int64) {
+            lock.lock()
+            defer { lock.unlock() }
+            bytes += delta
+            let now = Date()
+            guard now.timeIntervalSince(last) >= interval else { return }
+            last = now
+            callback(files, bytes)
+        }
+
+        func addFile() {
+            lock.lock()
+            defer { lock.unlock() }
+            files += 1
+            callback(files, bytes)
+        }
+
+        func report() {
+            lock.lock()
+            defer { lock.unlock() }
+            callback(files, bytes)
+        }
     }
 
     /// 备份能不能开始：备份根目录在、不和卡 / 导入位置重叠、空间够，然后建备份文件夹。不行就返回原因（只停备份）。
@@ -1391,128 +1512,6 @@ enum CardImporter {
         return videoFolderProblem(folder)
     }
 
-    /// 复制一个文件：.part → 校验 → 不覆盖地改名。返回账本 key（复制成功但读不回指纹就是 nil：
-    /// 文件好好的，只是不记账，下次导进同一个文件夹时整份比对会认出来）。
-    /// 错误分清楚：读卡出错 / 写目标出错 / 盘满 / 同名 —— 用户看到的原因不能全是「存储卡坏了」。
-    /// 「复制原片到…」（OriginalsCopier）也走这一个：同一套校验、同一道绝不覆盖的闸。
-    static func copyOne(_ copy: Copy, into destination: URL, cancel: AnalysisEngine.CancelFlag,
-                                onBytes: (Int64) -> Void) throws -> String? {
-        let fm = FileManager.default
-        let name = copy.originalName
-        let final = copy.target
-        let part = final.deletingLastPathComponent().appendingPathComponent("." + final.lastPathComponent + ".part")
-        try requireInside(final, destination)
-        try requireInside(part, destination)
-        // 计划之后才冒出来的同名文件（别的程序刚写进来）：不覆盖，报错跳过。
-        if fm.fileExists(atPath: final.path) { throw ImportError.targetExists(final.lastPathComponent) }
-
-        let input: FileHandle
-        do {
-            input = try FileHandle(forReadingFrom: copy.source)
-        } catch {
-            throw ImportError.readFailed(name, describe(error))
-        }
-        defer { try? input.close() }
-
-        // 上次崩掉留下的半截 —— 是我们自己的临时文件，在目标文件夹里。
-        if fm.fileExists(atPath: part.path) {
-            do { try fm.removeItem(at: part) } catch { throw ImportError.writeFailed(name, describe(error)) }
-        }
-        guard fm.createFile(atPath: part.path, contents: nil) else {
-            throw ImportError.writeFailed(name, "建不了临时文件")
-        }
-        var finished = false
-        defer { if !finished { try? fm.removeItem(at: part) } }
-        let output: FileHandle
-        do {
-            output = try FileHandle(forWritingTo: part)
-        } catch {
-            throw ImportError.writeFailed(name, describe(error))
-        }
-        func writeError(_ error: Error) -> ImportError {
-            posixCode(error) == ENOSPC ? .diskFull(name) : .writeFailed(name, describe(error))
-        }
-
-        var hasher = SHA256()
-        var written: Int64 = 0
-        do {
-            while true {
-                if cancel.isSet { throw ImportError.cancelled }
-                let chunk: Data
-                do {
-                    chunk = try autoreleasepool { try input.read(upToCount: 8 << 20) } ?? Data()
-                } catch {
-                    throw ImportError.readFailed(name, describe(error))
-                }
-                if chunk.isEmpty { break }
-                hasher.update(data: chunk)
-                do { try output.write(contentsOf: chunk) } catch { throw writeError(error) }
-                written += Int64(chunk.count)
-                onBytes(Int64(chunk.count))
-            }
-            do {
-                try output.synchronize()
-                try output.close()
-            } catch {
-                throw writeError(error)
-            }
-        } catch {
-            try? output.close()
-            throw error
-        }
-        let onDisk = (try? fm.attributesOfItem(atPath: part.path)[.size] as? NSNumber)?.int64Value ?? -1
-        guard written == copy.size, onDisk == copy.size else { throw ImportError.sizeMismatch(name) }
-        let reread: SHA256.Digest
-        // 重读校验也看取消旗：几十 GB 的视频要读上好一会儿，别让「取消」、⌘Q 干等。
-        do {
-            reread = try sha256(of: part, cancel: cancel)
-        } catch ImportError.cancelled {
-            throw ImportError.cancelled
-        } catch {
-            throw ImportError.writeFailed(name, describe(error))
-        }
-        guard reread == hasher.finalize() else { throw ImportError.verifyFailed(name) }
-
-        // 时间戳跟原片一样：访达按日期排、分析的增量复用（大小 + 修改时间）都靠它。改的是目标里的 .part。
-        var attrs: [FileAttributeKey: Any] = [:]
-        if let m = copy.modified { attrs[.modificationDate] = m }
-        if let c = copy.created { attrs[.creationDate] = c }
-        if !attrs.isEmpty { try? fm.setAttributes(attrs, ofItemAtPath: part.path) }
-
-        // RENAME_EXCL：目标已存在就失败 —— 原子的「绝不覆盖」。
-        // 不是每种卷都支持它：SMB / NFS 共享、部分 exFAT 盘（macOS 14 的 exfat 内核扩展实测过；15 以后换成
-        // FSKit，没实测）回 ENOTSUP。只在 ENOTSUP 时退回：lstat 看正式名字在不在，不在再普通 rename ——
-        // 这两步之间不是原子的，所以在这些非 APFS 卷上「绝不覆盖」降成了尽力而为（整张开始前、copyOne 开头
-        // 都已经查过同名，剩下的是几微秒的窗口）。用 lstat 不用 fileExists：fileExists 跟着符号链接走，
-        // 悬空的符号链接会被当成「不存在」然后被 rename 盖掉。EINVAL 不算「不支持」：macOS 上那是 flags
-        // 不合法或路径本身有问题，照常报错。
-        var renameCode: Int32 = 0
-        if pretendNoExclusiveRename {
-            renameCode = ENOTSUP
-        } else if renamex_np(part.path, final.path, UInt32(RENAME_EXCL)) != 0 {
-            renameCode = errno
-        }
-        if renameCode == ENOTSUP {
-            renameFallbacks.add()
-            var existing = stat()
-            if lstat(final.path, &existing) == 0 { throw ImportError.targetExists(final.lastPathComponent) }
-            let probe = errno
-            // 连「在不在」都说不清（没权限、I/O 错）：不冒险改名。
-            if probe != ENOENT { throw ImportError.writeFailed(name, describe(errnoError(probe))) }
-            if rename(part.path, final.path) != 0 {
-                let code = errno
-                if code == ENOSPC { throw ImportError.diskFull(name) }
-                throw ImportError.writeFailed(name, describe(errnoError(code)))
-            }
-        } else if renameCode != 0 {
-            if renameCode == EEXIST { throw ImportError.targetExists(final.lastPathComponent) }
-            throw ImportError.writeFailed(name, String(cString: strerror(renameCode)))
-        }
-        finished = true
-        guard let fp = try? fingerprint(final, size: copy.size) else { return nil }
-        return Ledger.key(name: name, size: copy.size, fingerprint: fp)
-    }
-
     // MARK: 小工具
 
     /// 所有写操作的闸：只许是目标文件夹的直接子项（存储卡上的东西永远不碰）。
@@ -1554,19 +1553,6 @@ enum CardImporter {
             hasher.update(data: try handle.read(upToCount: chunk) ?? Data())
         }
         return hasher.finalize().prefix(16).map { String(format: "%02x", $0) }.joined()
-    }
-
-    static func sha256(of url: URL, cancel: AnalysisEngine.CancelFlag? = nil) throws -> SHA256.Digest {
-        let handle = try FileHandle(forReadingFrom: url)
-        defer { try? handle.close() }
-        var hasher = SHA256()
-        while true {
-            if cancel?.isSet == true { throw ImportError.cancelled }
-            let chunk = try autoreleasepool { try handle.read(upToCount: 8 << 20) } ?? Data()
-            if chunk.isEmpty { break }
-            hasher.update(data: chunk)
-        }
-        return hasher.finalize()
     }
 
     /// 系统调用的 errno 包成错误，交给 describe 出中文原因。
@@ -1621,7 +1607,7 @@ enum CardImporter {
         }
     }
 
-    private static func isDirectory(_ url: URL) -> Bool {
+    static func isDirectory(_ url: URL) -> Bool {
         var isDir: ObjCBool = false
         return FileManager.default.fileExists(atPath: url.path, isDirectory: &isDir) && isDir.boolValue
     }
@@ -2028,6 +2014,7 @@ private final class ImportLiveBox: @unchecked Sendable {
 ///    配 --save-settings 把 --dest-root 记进数据目录 —— 走界面那套「导到哪」，见 CardImportDestinations.swift）
 ///   [--backup <备份根目录>] [--backup-full-at N] [--unplug-backup-after N]（第二份备份；后两个是测试备份盘满、被拔）
 ///   [--no-videos]（「视频也导入」关着；不给就按设置，默认开）
+///   [--serial]（一个文件校验、备份完才读下一个：取消点按字节数钉死的那几条要先后固定；平时两步交叠）
 /// 账本在 LABELGUI_DATA_DIR 里；必须给 --dest —— 测试不往真的「图片」文件夹里写。
 /// --cancel-after N：复制完 N 个文件就取消；--cancel-at-bytes B：复制到第 B 字节（文件中间）就取消
 /// —— 验证 .part 清干净、账本只记了导完的。--plant-after-plan：计划做完、复制之前往目标里放一个同名文件
@@ -2167,6 +2154,7 @@ enum CardImportCLI {
             { attempt in attempt == at ? CardImporter.ImportError.diskFull("备份测试") : nil }
         }
         let outcome = CardImporter.execute(plan, ledgerURL: ledgerURL, cancel: flag, progressInterval: 0,
+                                           overlap: args.contains("--serial") ? 0 : 3,
                                            backupFault: fault) { files, bytes in
             if let n = cancelAfter, files >= n { flag.set() }
             if let b = cancelAtBytes, bytes >= b { flag.set() }
@@ -2182,6 +2170,10 @@ enum CardImportCLI {
         print(outcome.summary + "（\(outcome.copiedFiles) 个文件）")
         print(String(format: "elapsed=%.3f", outcome.elapsed))
         print("RENAME_EXCL 退路：\(CardImporter.renameFallbacks.value) 次")
+        if let probe = CardImporter.cacheProbe {
+            print("校验之前还留在内存里：\(probe.resident)/\(probe.pages) 页（\(probe.files) 个文件）")
+        }
+        if let manifest = outcome.manifest { print("导入清单：\(manifest.path)") }
         for f in outcome.failed { print("  失败 \(f.name)：\(f.reason)") }
         if outcome.backupDestination != nil {
             print("备份：写成 \(outcome.backupCopiedFiles)/\(outcome.backupPlannedFiles) 个文件" +
