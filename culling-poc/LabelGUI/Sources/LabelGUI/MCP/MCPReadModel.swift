@@ -255,7 +255,22 @@ enum MCPReadModel {
 
     // MARK: - cull_list_photos
 
-    static func photos(_ s: BatchStore, session: String, args: [String: Any], textMax: Int) -> Result<[String: Any], Failure> {
+    /// 按条件选出来的一页（cull_list_photos、cull_contact_sheet 共用同一套条件、排序和翻页）。
+    struct Selection {
+        let page: [BatchItem]
+        /// 符合条件的一共几张、这一页从第几张起（从 0 起）。
+        let total: Int
+        let start: Int
+        /// 翻页中间判决、分组或客户选中变过。
+        let changed: Bool
+        /// 这一页只给到第 kept 张时的 next_cursor（后面没有了 = null）。
+        let cursor: (Int) -> Any
+    }
+
+    /// 选照片。翻页记的是「看到哪一张」（那张在文件夹里的序号），不是「第几张」：AI 看完一页可用的、把其中几张改成废片
+    /// 再翻，这几张已经不在「可用」里了，按第几张数会把后面同样多的几张跳过去，谁也不知道漏看了。
+    static func select(_ s: BatchStore, kind: String, session: String, args: [String: Any],
+                       limit: Int) -> Result<Selection, Failure> {
         let verdicts: Set<String> = Set((args["verdict"] as? [String]) ?? [])
         let reason = args["reason"] as? String
         let chapter = args["chapter"].flatMap(MCPArgs.integer)
@@ -266,7 +281,6 @@ enum MCPReadModel {
         // 客户选中（优化分析 MC-02，审查 F11-b）：true = 只列客户选中的，false = 只列没选中的，不给 = 不筛
         let clientPick = args["client_pick"] as? Bool
         let sort = args["sort"] as? String ?? "time"
-        let limit = args["limit"].flatMap(MCPArgs.integer) ?? 50
 
         // 筛选条件的哈希：cursor 只能用在同一组条件上（limit 不算，换页大小照样接得上）
         var filter: [String: Any] = ["sort": sort, "manual_only": manualOnly]
@@ -279,54 +293,109 @@ enum MCPReadModel {
         filter["client_pick"] = clientPick ?? NSNull()
         let filterHash = MCPCursor.sha1(MCPJSON.string(filter), length: 12)
         let state = stateFingerprint(s)
-        var offset = 0
-        var changed = false
+        var asked: MCPCursor.Payload?
         if let raw = args["cursor"] as? String {
-            switch MCPCursor.decode(raw, kind: "photos", session: session, filter: filterHash) {
+            switch MCPCursor.decode(raw, kind: kind, session: session, filter: filterHash) {
             case .failure(let f): return .failure(f)
-            case .success(let c):
-                offset = c.offset
-                changed = c.state != state
+            case .success(let c): asked = c
             }
         }
 
-        var matched: [BatchItem] = s.items.filter { item in
-            if !verdicts.isEmpty && !verdicts.contains(verdictName(item.verdict)) { return false }
-            if let reason, !item.rejectReasons.contains(reason) { return false }
-            if let chapter, chapterNo(item) != chapter { return false }
-            if let scene, item.take != scene { return false }
-            if let dup, item.burstGroup != dup { return false }
-            if let body, !bodyMatches(item, body, s) { return false }
-            if manualOnly && !s.isManual(item.id) { return false }
-            if let clientPick, s.clientPicks.contains(item.id) != clientPick { return false }
-            return true
-        }
+        // 先把整场排好（判决变了顺序不变），再筛：看到哪一张在这个顺序里找得到
+        var all: [BatchItem] = s.items
         switch sort {
         case "id":
-            matched.sort { $0.id < $1.id }
+            all.sort { $0.id < $1.id }
         case "sharpness":
             // 锐度从高到低（同分按文件夹里的顺序）
-            matched.sort { a, b in a.sharpness == b.sharpness ? a.order < b.order : a.sharpness > b.sharpness }
+            all.sort { a, b in a.sharpness == b.sharpness ? a.order < b.order : a.sharpness > b.sharpness }
         default:
-            BatchStore.sort(&matched, by: .captureTime)
+            BatchStore.sort(&all, by: .captureTime)
+        }
+        // 上一页最后那张后面的都没看过；那张不在了（重新分析过）就退回按第几张数
+        let seenUpTo: Int? = asked?.after.flatMap { last in all.firstIndex { $0.order == last } }
+        var matched: [BatchItem] = []
+        var seen = 0
+        for (i, item) in all.enumerated() {
+            if !verdicts.isEmpty && !verdicts.contains(verdictName(item.verdict)) { continue }
+            if let reason, !item.rejectReasons.contains(reason) { continue }
+            if let chapter, chapterNo(item) != chapter { continue }
+            if let scene, item.take != scene { continue }
+            if let dup, item.burstGroup != dup { continue }
+            if let body, !bodyMatches(item, body, s) { continue }
+            if manualOnly && !s.isManual(item.id) { continue }
+            if let clientPick, s.clientPicks.contains(item.id) != clientPick { continue }
+            matched.append(item)
+            if let seenUpTo, i <= seenUpTo { seen += 1 }
         }
         let total = matched.count
-        let start = min(offset, total)
+        let start = min(seenUpTo == nil ? (asked?.offset ?? 0) : seen, total)
         let page = Array(matched[start..<min(total, start + limit)])
-        let groupSizes = s.groupSizes
-        let rows: [[String: Any]] = page.map { row($0, s, groupSizes: groupSizes) }
-        var out: [String: Any] = ["total": total, "returned": rows.count, "rows": rows, "offset": start]
-        func cursor(_ next: Int) -> Any {
-            next < total ? MCPCursor.encode(.init(offset: next, kind: "photos", session: session, filter: filterHash, state: state)) : NSNull()
+        return .success(Selection(page: page, total: total, start: start, changed: asked.map { $0.state != state } ?? false) { kept in
+            guard kept > 0, start + kept < total else { return NSNull() }
+            return MCPCursor.encode(.init(offset: start + kept, kind: kind, session: session, filter: filterHash, state: state,
+                                          after: page[kept - 1].order))
+        })
+    }
+
+    static func photos(_ s: BatchStore, session: String, args: [String: Any], textMax: Int) -> Result<[String: Any], Failure> {
+        let limit = args["limit"].flatMap(MCPArgs.integer) ?? 50
+        let sel: Selection
+        switch select(s, kind: "photos", session: session, args: args, limit: limit) {
+        case .failure(let f): return .failure(f)
+        case .success(let x): sel = x
         }
-        out["next_cursor"] = cursor(start + rows.count)
-        if changed { out["session_changed"] = true }
+        let groupSizes = s.groupSizes
+        let rows: [[Any]] = sel.page.map { compactRow($0, s, groupSizes: groupSizes) }
+        var out: [String: Any] = ["total": sel.total, "returned": rows.count, "columns": photoColumns, "rows": rows]
+        out["offset"] = sel.start
+        out["next_cursor"] = sel.cursor(rows.count)
+        if sel.changed { out["session_changed"] = true }
         let fitted = MCPJSON.fittingObject(out, list: "rows", limit: textMax) { o, kept in
             o["truncated"] = true
             o["returned"] = kept
-            o["next_cursor"] = cursor(start + kept)
+            o["next_cursor"] = sel.cursor(kept)
         }
         return .success(fitted)
+    }
+
+    /// cull_list_photos 的表头：每行是按这个顺序的数组，字段名只写一次（21 张 5,059 字 → 不到 2,000 字；几百张的场次以前
+    /// 光字段名就占一大半）。最后一列 extra 是少数照片才有的那些（photoExtra），没有就不带、这一行短一格。
+    static let photoColumns = ["id", "verdict", "capture_time", "chapter", "scene", "scene_rank", "near_duplicate", "sharpness",
+                               "focus", "clip_pct", "face_quality", "faces", "extra"]
+
+    /// 列表用的一行：小数位数够看就行（锐度、对焦 1 位，其余 2 位），完整的在 cull_get_photos。
+    static func compactRow(_ item: BatchItem, _ s: BatchStore, groupSizes: [Int: Int]) -> [Any] {
+        let r = row(item, s, groupSizes: groupSizes)
+        var out: [Any] = []
+        for name in photoColumns.dropLast() {
+            switch name {
+            case "sharpness", "focus": out.append(rounded(r[name], 10))
+            case "clip_pct", "face_quality": out.append(rounded(r[name], 100))
+            default: out.append(r[name] ?? NSNull())
+            }
+        }
+        var extra = photoExtra(item, s)
+        if item.focus == nil { extra["focus_estimated"] = true }
+        if let note = r["client_note"] { extra["client_note"] = note }
+        if !extra.isEmpty { out.append(extra) }
+        return out
+    }
+
+    private static func rounded(_ value: Any?, _ scale: Double) -> Any {
+        guard let x = value as? Double else { return NSNull() }
+        return (x * scale).rounded() / scale
+    }
+
+    /// 少数照片才有的（没有就不写，省字）：废片理由、几个人闭眼、谁改判的、客户选中。
+    static func photoExtra(_ item: BatchItem, _ s: BatchStore) -> [String: Any] {
+        var e: [String: Any] = [:]
+        if !item.rejectReasons.isEmpty { e["reasons"] = item.rejectReasons }
+        let closed = item.faces.filter { $0.eyeClosed == true }.count
+        if closed > 0 { e["eyes_closed"] = closed }
+        if let by = changedBy(item.id, s) { e["changed_by"] = by }
+        if s.clientPicks.contains(item.id) { e["client_pick"] = true }
+        return e
     }
 
     /// 机身筛选：机身 key（同型号两台时带序列号）、型号、序列号、界面上显示的名字，哪个对上都算。
@@ -335,7 +404,7 @@ enum MCPReadModel {
         return s.bodies.contains { $0.key == item.body && $0.name == body }
     }
 
-    /// 一张照片一行（§3.2）：值为空的字段省略。clip_pct 是百分数（和 thresholds.clip_pct 同一个单位）。
+    /// 一张照片的基本数据（§3.2）：值为空的字段省略。cull_get_photos 在它上面加细节，列表压成 compactRow。clip_pct 是百分数（和 thresholds.clip_pct 同一个单位）。
     static func row(_ item: BatchItem, _ s: BatchStore, groupSizes: [Int: Int]) -> [String: Any] {
         var r: [String: Any] = ["id": item.id, "verdict": verdictName(item.verdict), "reasons": item.rejectReasons]
         if let t = item.captureTime { r["capture_time"] = timeFormatter.string(from: t) }
@@ -581,7 +650,7 @@ enum MCPReadModel {
         var recommended: Any = NSNull()
         let shown = members.prefix(memberCap)
         g["members"] = shown.map { m -> [String: Any] in
-            var row: [String: Any] = ["id": m.id, "verdict": verdictName(m.verdict), "manual": s.isManual(m.id)]
+            var row: [String: Any] = ["id": m.id, "verdict": verdictName(m.verdict)]
             if let by = changedBy(m.id, s) { row["changed_by"] = by }
             if let r = rank(m) {
                 row["rank"] = r
@@ -597,8 +666,9 @@ enum MCPReadModel {
     }
 }
 
-/// cull_list_photos / cull_list_groups 的 cursor（§10.4）：base64url 编码的 {offset, 筛选条件哈希, session, state}。
-/// session 对不上 → invalid_argument；state（内存状态指纹）变了 → 从同一个 offset 接着给，带 session_changed:true。
+/// cull_list_photos / cull_contact_sheet / cull_list_groups 的 cursor（§10.4）：base64url 编码的 {offset, 筛选条件哈希, session,
+/// state, 看到哪一张}。session 对不上 → invalid_argument；state（内存状态指纹）变了 → 接着给，带 session_changed:true：列照片的
+/// 从看到的那一张后面接（after），分组的从同一个 offset 接。
 enum MCPCursor {
     struct Payload: Equatable {
         let offset: Int
@@ -606,6 +676,8 @@ enum MCPCursor {
         let session: String
         let filter: String
         let state: String
+        /// 上一页最后那张照片在文件夹里的序号（BatchItem.order）；分组的 cursor 没有。
+        var after: Int?
     }
 
     static func sha1(_ text: String, length: Int) -> String {
@@ -618,7 +690,8 @@ enum MCPCursor {
     }
 
     static func encode(_ p: Payload) -> String {
-        let obj: [String: Any] = ["o": p.offset, "k": p.kind, "s": p.session, "f": p.filter, "t": p.state]
+        var obj: [String: Any] = ["o": p.offset, "k": p.kind, "s": p.session, "f": p.filter, "t": p.state]
+        if let after = p.after { obj["a"] = after }
         let b64 = Data(MCPJSON.string(obj).utf8).base64EncodedString()
         return b64.replacingOccurrences(of: "+", with: "-").replacingOccurrences(of: "/", with: "_")
             .replacingOccurrences(of: "=", with: "")
@@ -632,7 +705,8 @@ enum MCPCursor {
               let offset = obj["o"].flatMap(MCPArgs.integer), offset >= 0,
               let kind = obj["k"] as? String, let session = obj["s"] as? String,
               let filter = obj["f"] as? String, let state = obj["t"] as? String else { return nil }
-        return Payload(offset: offset, kind: kind, session: session, filter: filter, state: state)
+        return Payload(offset: offset, kind: kind, session: session, filter: filter, state: state,
+                       after: obj["a"].flatMap(MCPArgs.integer))
     }
 
     static func decode(_ raw: String, kind: String, session: String, filter: String) -> Result<Payload, MCPReadModel.Failure> {
@@ -699,8 +773,9 @@ enum MCPArgs {
     static let cursor: Spec = .string(maxLength: 512)
     static let limit: Spec = .int(1...100)
     static let overviewSpec = ToolSpec(props: ["session": session], required: [])
-    static let photosSpec: ToolSpec = {
-        var p: [String: Spec] = ["session": session, "cursor": cursor, "limit": limit, "manual_only": .bool]
+    /// 按条件选照片的那几个参数：cull_list_photos 和 cull_contact_sheet 一样。
+    static let filterProps: [String: Spec] = {
+        var p: [String: Spec] = ["manual_only": .bool]
         p["verdict"] = .strings(count: 0...3, maxLength: 16, oneOf: ["pick", "usable", "reject"])
         // 取值固定（优化分析 MC-06 第 1 条）：以前写错（"blurry"）静默回 0 张，AI 会说「没有虚焦的」
         p["reason"] = .oneOf(reasonValues)
@@ -710,6 +785,26 @@ enum MCPArgs {
         p["body"] = .string(maxLength: 120)
         p["sort"] = .oneOf(["time", "id", "sharpness"])
         p["client_pick"] = .bool
+        return p
+    }()
+    static let photosSpec: ToolSpec = {
+        var p = filterProps
+        p["session"] = session
+        p["cursor"] = cursor
+        p["limit"] = limit
+        return ToolSpec(props: p, required: [])
+    }()
+    /// 联系表一页最多几张：再多每张太小，看不出表情和构图。
+    static let sheetMax = 30
+    static let sheetSpec: ToolSpec = {
+        var p = filterProps
+        p["session"] = session
+        p["cursor"] = cursor
+        p["ids"] = .strings(count: 1...sheetMax, maxLength: 128, oneOf: nil)
+        p["per_page"] = .int(4...sheetMax)
+        p["crop"] = .oneOf(["full", "face"])
+        p["inline"] = .bool
+        p["deadline_seconds"] = .deadline
         return ToolSpec(props: p, required: [])
     }()
     /// 废片理由的固定取值 = BatchStore.reasonOrder（那个在 @MainActor 的 store 上，这里是 nonisolated 的校验；自检对过两份一样）。
@@ -930,6 +1025,7 @@ enum MCPArgs {
             "cull_session_overview": overviewSpec, "cull_list_photos": photosSpec, "cull_get_photos": getSpec,
             "cull_list_groups": groupsSpec, "cull_preview_photos": previewSpec, "collage_get_state": collageStateSpec,
         ]
+        s["cull_contact_sheet"] = sheetSpec
         s["app_open_session"] = openSpec
         s["cull_set_verdicts"] = verdictsSpec
         s["cull_show_photos"] = showSpec
@@ -995,6 +1091,11 @@ enum MCPArgs {
             if args["pending_only"] as? Bool == true, (args["kind"] as? String ?? "scene") != "scene" {
                 return Problem(message: "pending_only 只对 kind=scene（场）。",
                                hint: "章节里还有几场没处理看 cull_session_overview 的 chapters[].pending_scenes；近似重复组没有「待处理」")
+            }
+        case "cull_contact_sheet":
+            if given("ids"), let other = (filterProps.keys.sorted() + ["cursor", "per_page"]).first(where: given) {
+                return Problem(message: "ids 不和 \(other) 一起用：ids 是指定这几张，其余是按条件选、一页一页翻。",
+                               hint: "只留一种；ids 一次最多 \(sheetMax) 张")
             }
         case "collage_get_state":
             if given("candidates_limit") && !given("candidates_for") {

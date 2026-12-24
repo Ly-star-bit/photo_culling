@@ -55,16 +55,18 @@ enum MCPLiveTools {
         "collage_preflight": Route(method: "collage.preflight", write: false, session: .required, deadlineMs: 30_000),
         "collage_print_spec": Route(method: "collage.print_spec", write: true, session: .required, deadlineMs: 10_000),
         "collage_cover": Route(method: "collage.cover", write: true, session: .required, deadlineMs: 10_000),
+        // 联系表：几十张拼成一张图；裁脸时可能要从原图解，和逐张看一样给 30 s
+        "cull_contact_sheet": Route(method: "cull.contact_sheet", write: false, session: .required, deadlineMs: 30_000),
     ]
 
-    /// 会转发的桥方法（§10.4 的 12 个 + 方案栏的 2 个 + 导出 + 设计版式的 2 个 + 导入客户选择 + 相册整本的 6 个；app 的
+    /// 会转发的桥方法（§10.4 的 12 个 + 方案栏的 2 个 + 导出 + 设计版式的 2 个 + 导入客户选择 + 相册整本的 6 个 + 联系表；app 的
     /// capabilities 里没有的回 app_version_mismatch / app_too_old：旧版 app 没有这些）。
     static let wired: Set<String> = ["cull.read", "cull.preview", "collage.state", "session.open", "cull.set_verdicts", "cull.show",
                                      "collage.apply_template", "collage.run_kit", "collage.next_cover", "collage.set_text",
                                      "collage.set_style", "undo", "collage.save_variant", "collage.open_variant",
                                      "collage.export", "collage.set_layout", "collage.auto_layout", "cull.import_client_picks",
                                      "collage.pages", "collage.move_photos", "collage.replace_photo", "collage.preflight",
-                                     "collage.print_spec", "collage.cover"]
+                                     "collage.print_spec", "collage.cover", "cull.contact_sheet"]
 
     /// 结果里带拼图预览的写（和 collage_get_state 一样处理：存一份、内联）。
     static let collageWrites: Set<String> = ["collage.apply_template", "collage.run_kit", "collage.next_cover", "collage.set_text",
@@ -146,6 +148,13 @@ enum MCPLiveTools {
             // 不内联，预算就只剩单张上限（4 张 × 350 KB），全部存成文件 —— 图片超限时的退路就是它（§10.3「输出目录」）
             let inline = call.arguments["inline"] as? Bool ?? true
             params["budget_kb"] = inline ? MCPConfig.inlineKB : 4 * MCPConfig.perImageKB
+        case "cull.contact_sheet":
+            var args = call.arguments
+            for k in ["session", "inline", "deadline_seconds"] { args[k] = nil }
+            params["args"] = args
+            // 一次就一张图：内联预算整个给它；inline:false 存成文件，按逐张看的合计上限给，字更清楚
+            let inline = call.arguments["inline"] as? Bool ?? true
+            params["budget_kb"] = inline ? MCPConfig.inlineKB : 4 * MCPConfig.perImageKB
         case "collage.state":
             for k in ["include_preview", "max_edge", "candidates_for", "candidates_limit", "include", "tray_offset"] {
                 if let v = call.arguments[k] { params[k] = v }
@@ -168,6 +177,8 @@ enum MCPLiveTools {
         switch route.method {
         case "cull.preview":
             return previewResult(result, session: sessionKey ?? "", face: call.arguments["crop"] as? String == "face", inline: inline)
+        case "cull.contact_sheet":
+            return sheetResult(result, session: sessionKey ?? "", inline: inline)
         case "collage.state":
             let include = call.arguments["include_preview"] as? Bool ?? true
             return collageResult(result, inline: inline && include)
@@ -313,6 +324,34 @@ enum MCPLiveTools {
         out["pending_writes"] = r["pending_writes"] ?? 0
         out["warnings"] = warnings
         let text: [String: Any] = ["type": "text", "text": MCPJSON.string(out)]
+        return MCPStdioServer.ToolResult(content: [text] + blocks)
+    }
+
+    /// cull_contact_sheet 的结果：每张一行（n = 图上的编号）+ 联系表文件的路径，后面跟一个 image 块。一张都没选中时没有图。
+    static func sheetResult(_ r: [String: Any], session: String, inline: Bool) -> MCPStdioServer.ToolResult {
+        var out = r
+        var blocks: [[String: Any]] = []
+        let b64 = out.removeValue(forKey: "jpeg_b64")
+        if b64 != nil {
+            guard let data = jpeg(b64, bytes: out["bytes"]) else {
+                return .error("internal", "app 给的联系表核对不过（不是完整的 JPEG）。", hint: "再调一次；还不行就是 app 的 bug")
+            }
+            let edge = max(MCPArgs.integer(out["width"] ?? 0) ?? 0, MCPArgs.integer(out["height"] ?? 0) ?? 0)
+            let name = MCPOutput.previewName(sha: MCPCursor.sha1Data(data), id: "contact-sheet", edge: edge,
+                                             face: out["crop"] as? String == "face")
+            switch MCPOutput.save(data, key: session, name: name) {
+            case .success(let path):
+                out["file"] = path
+            case .failure(let u):
+                if !inline { return .error("output_dir_unusable", u.message, hint: u.hint) }
+                out["file"] = NSNull()
+                var warnings = out["warnings"] as? [[String: Any]] ?? []
+                warnings.append(MCPStatus.warning("output_dir_unusable", u.message + " 图照常内联，只是没存文件。", hint: u.hint))
+                out["warnings"] = warnings
+            }
+            if inline { blocks.append(imageBlock(data)) }
+        }
+        let text: [String: Any] = ["type": "text", "text": MCPJSON.fitting(out, list: "rows")]
         return MCPStdioServer.ToolResult(content: [text] + blocks)
     }
 

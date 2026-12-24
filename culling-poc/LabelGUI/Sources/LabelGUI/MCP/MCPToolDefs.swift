@@ -1,6 +1,6 @@
 import Foundation
 
-/// 30 个工具定义（v1 的 18 个 + 方案栏的 2 个 + 导出 + 设计版式的 2 个 + 导入客户选择 + 相册整本的 6 个）和两版 instructions
+/// 31 个工具定义（v1 的 18 个 + 方案栏的 2 个 + 导出 + 设计版式的 2 个 + 导入客户选择 + 相册整本的 6 个 + 联系表）和两版 instructions
 /// （DESIGN §10.1；schema 规则见 §3.0）。相册整本的 6 个（相册 A + B 第 2 波 · M）：翻页 / 改跨页、照片挪到别的跨页、换一格照片、
 /// 导出前检查（只读）、印厂规格、封面；只导几个跨页、看版 PDF 并进 collage_export，换照片的候选、整本的跨页摘要并进 collage_get_state。
 /// - 全部写在下面一个原始 JSON 字符串里，启动时解析一次：大字典字面量会让 Xcode 16 / Swift 6.1 的类型检查超时（5277c01）。
@@ -36,7 +36,7 @@ enum MCPToolDefs {
 
     static let liveInstructions = """
     xuanpian 是本机「选片工具」（photo culling + collage）的接口，这一版只做实时：用户开着 app 时，读 app 当前打开的那一场（判决 pick/usable/reject、废片理由、章节、场、近似重复、人脸/闭眼/对焦/锐度/EXIF、预览图），以及改判、在 app 里定位照片、切场次、套拼图模板、一键成套、换封面、改标题/刊头/期号、换样式色调、存成方案、切方案、导出图片、撤销，都由 app 自己执行，窗口里当场看得到，用户按 ⌘Z 能撤。app 没开时只能看状态、列场次、列模板，其余工具返回 app_not_running：MCP 绝不会启动 app，请用户自己打开。先调 app_status。
-    流程：app_status（live.state 是 live 才能用其余工具；live.open_session 是 app 当前打开的那一场，所有 session 参数都填它）→ cull_session_overview → cull_list_groups / cull_list_photos → cull_get_photos / cull_preview_photos（看眼睛、对焦用 crop=face）。要别的场次：cull_list_sessions 找到它，再 app_open_session（只能打开 app「最近场次」里的；会清掉 app 里这一场的撤销记录，先问用户）。改判用 cull_set_verdicts，给用户看用 cull_show_photos，客户发回来的选择用 cull_import_client_picks（先 dry_run 给用户看认出了哪些）；拼图先 collage_get_state（tray 是托盘里的照片数：模板、整本婚礼相册、封面都只用托盘里的照片；托盘空着就先用 collage_auto_layout 的 photos 填这一场的照片 id，不在托盘的会自动进托盘），再 collage_apply_template / collage_run_kit / collage_next_cover / collage_set_text / collage_set_style，结果里有 app 当前画面的预览；模板不合适就自己设计：collage_list_templates（include=["layout_grammar"]）看语法，collage_set_layout 把版式放进当前页（collage_auto_layout 让 app 的引擎先排一版，读回 layout 再改）；要给用户出几版设计挑，每排好一版就 collage_save_variant 存成方案（不会被下一版盖掉），collage_open_variant 切回某一版；相册改整本：collage_get_state 的 album.spreads 看每个跨页放了哪几张，collage_pages 翻页、加删挪锁跨页、镜像、单边换版式，collage_move_photos 把照片挪到别的跨页，collage_replace_photo 换一格照片（候选用 collage_get_state 的 candidates_for 拿），collage_cover 做封面，交印厂前 collage_preflight 导出前检查、collage_print_spec 看和套印厂规格；导出成图片用 collage_export（清晰度 1–3 倍，写到拼图页「导出 ▾」里设的目录；pages 只导几个跨页，proof 出给客户的看版 PDF）；撤销 AI 自己刚做的一步用 app_undo。
+    流程：app_status（live.state 是 live 才能用其余工具；live.open_session 是 app 当前打开的那一场，所有 session 参数都填它）→ cull_session_overview → cull_list_groups / cull_list_photos → cull_contact_sheet 成批看图（一页最多 30 张，几十张以上先看它）→ 拿不准的 cull_preview_photos 细看（眼睛、对焦用 crop=face）。要别的场次：cull_list_sessions 找到它，再 app_open_session（只能打开 app「最近场次」里的；会清掉 app 里这一场的撤销记录，先问用户）。改判用 cull_set_verdicts，给用户看用 cull_show_photos，客户发回来的选择用 cull_import_client_picks（先 dry_run 给用户看认出了哪些）；拼图先 collage_get_state（tray 是托盘里的照片数：模板、整本婚礼相册、封面都只用托盘里的照片；托盘空着就先用 collage_auto_layout 的 photos 填这一场的照片 id，不在托盘的会自动进托盘），再 collage_apply_template / collage_run_kit / collage_next_cover / collage_set_text / collage_set_style，结果里有 app 当前画面的预览；模板不合适就自己设计：collage_list_templates（include=["layout_grammar"]）看语法，collage_set_layout 把版式放进当前页（collage_auto_layout 让 app 的引擎先排一版，读回 layout 再改）；要给用户出几版设计挑，每排好一版就 collage_save_variant 存成方案（不会被下一版盖掉），collage_open_variant 切回某一版；相册改整本：collage_get_state 的 album.spreads 看每个跨页放了哪几张，collage_pages 翻页、加删挪锁跨页、镜像、单边换版式，collage_move_photos 把照片挪到别的跨页，collage_replace_photo 换一格照片（候选用 collage_get_state 的 candidates_for 拿），collage_cover 做封面，交印厂前 collage_preflight 导出前检查、collage_print_spec 看和套印厂规格；导出成图片用 collage_export（清晰度 1–3 倍，写到拼图页「导出 ▾」里设的目录；pages 只导几个跨页，proof 出给客户的看版 PDF）；撤销 AI 自己刚做的一步用 app_undo。
     出错时：user_busy 的 data.transient 为 true 是用户正在拖动或打字，等几秒再调；为 false 是开着对话框、连拍挑选或裁切，请用户先关掉，不要重试。app_outcome_unknown：用结果里的 op_id 原样再调同一个工具，不要换工具。session_not_open：先 app_status 看 open_session。其他错误按 hint 改。读到的是 app 内存里的状态（含还没存盘的改动）。图片是缩小预览，文字结果里有预览文件的路径；不要直接读原图（几十 MB）。session 可以填照片文件夹的绝对路径，也可以填 16 位 session key。
     """
 
@@ -118,8 +118,8 @@ enum MCPToolDefs {
     }
     """#
 
-    // MARK: - 30 个工具（顺序 = §10.1 表的 1–18，再接方案栏的 19、20、导出 21、设计版式的 22、23、导入客户选择 24、
-    // 相册整本的 25–30：翻页 / 改跨页、挪照片、换照片、导出前检查、印厂规格、封面）
+    // MARK: - 31 个工具（顺序 = §10.1 表的 1–18，再接方案栏的 19、20、导出 21、设计版式的 22、23、导入客户选择 24、
+    // 相册整本的 25–30：翻页 / 改跨页、挪照片、换照片、导出前检查、印厂规格、封面，联系表 31）
 
     private static let definitionsJSON = #"""
     [
@@ -138,8 +138,8 @@ enum MCPToolDefs {
      "annotations":"$READ","_meta":"$ALWAYS_LOAD"},
 
     {"name":"collage_list_templates","title":"拼图模板与成套",
-     "description":"列出拼图和相册能用的东西：内置模板（现在 {{template_count}} 个，{{category_count}} 个分类：{{categories}}），每个模板的分类、照片格数、需要几张横图和竖图（photo_cells；fit_aspects 为 true 的套用时还会按照片比例重排）；一键成套 kits（{{kits}}）；样式 style、色调 look、画布 canvas；要自己设计版式，include 里写 layout_grammar 拿语法（节点怎么写、字体、字重、取景、形状和例子，默认不列）。collage_apply_template 的 template、collage_run_kit 的 kit、collage_set_style 的 style/look、collage_set_layout 的 canvas 就取这里的值；列表里没有的画布请用户在 app 里换。",
-     "description_disabled":"列出拼图和相册能用的东西：内置模板（现在 {{template_count}} 个，{{category_count}} 个分类：{{categories}}），每个模板的分类、照片格数、需要几张横图和竖图（photo_cells；fit_aspects 为 true 的套用时还会按照片比例重排）；一键成套 kits（{{kits}}）；样式 style、色调 look、画布 canvas；自己设计版式用的语法（include 里写 layout_grammar）。这个服务器设了 LABELGUI_MCP_LIVE=0，不连 app，只能列出来看。",
+     "description":"列出拼图和相册能用的东西：内置模板（现在 {{template_count}} 个，{{category_count}} 个分类：{{categories}}），一行一个、按 template_columns 的顺序：名字、分类、照片格数、需要几张 [横图, 竖图, 方图]（null = 散落或印样，套用时现排）、extra（fit_aspects 套用时还会按照片比例重排，scatter 散落，contact_sheet 印样）；一键成套 kits（{{kits}}）；样式 style、色调 look、画布 canvas；要自己设计版式，include 里写 layout_grammar 拿语法（节点怎么写、字体、字重、取景、形状和例子，默认不列）。collage_apply_template 的 template、collage_run_kit 的 kit、collage_set_style 的 style/look、collage_set_layout 的 canvas 就取这里的值；列表里没有的画布请用户在 app 里换。",
+     "description_disabled":"列出拼图和相册能用的东西：内置模板（现在 {{template_count}} 个，{{category_count}} 个分类：{{categories}}），一行一个、按 template_columns 的顺序：名字、分类、照片格数、需要几张 [横图, 竖图, 方图]（null = 散落或印样，套用时现排）、extra（fit_aspects 套用时还会按照片比例重排，scatter 散落，contact_sheet 印样）；一键成套 kits（{{kits}}）；样式 style、色调 look、画布 canvas；自己设计版式用的语法（include 里写 layout_grammar）。这个服务器设了 LABELGUI_MCP_LIVE=0，不连 app，只能列出来看。",
      "inputSchema":{"type":"object","properties":{
        "category":{"type":"string","maxLength":40,"description":"只列这个分类（或名字里含这几个字）的模板"},
        "include":{"type":"array","items":{"type":"string","enum":["templates","kits","styles","looks","canvases","layout_grammar"]},"uniqueItems":true,"description":"只要这几部分；默认是除了 layout_grammar 以外的全部"}},
@@ -152,7 +152,7 @@ enum MCPToolDefs {
      "annotations":"$READ"},
 
     {"name":"cull_list_photos","title":"列照片",
-     "description":"按条件列出 app 当前打开的那一场里的照片，每张一行精简数据：id、判决、废片理由、拍摄时间（已加机身对时偏移）、章节、场和场内名次、近似重复组、锐度（排序用）、对焦（focus：判虚焦用，低于 thresholds.focus 判虚焦）、曝光裁切、人脸质量、人脸数和闭眼数、是否人工改判（manual；changed_by 是 ai = AI 用 cull_set_verdicts 改的、user = 用户亲手改的）、客户选中（client_pick:true）和客户备注（client_note：导入客户选择时文件名后面的话，比如「去路人」；有才给）。条件之间是 AND。分页：结果里有 next_cursor，原样传回 cursor 就是下一页（超文字上限时这页少于 limit、标 truncated）；翻页中间判决变了会带 session_changed:true。要完整细节（EXIF、每张脸）用 cull_get_photos；要看图用 cull_preview_photos。",
+     "description":"按条件列出 app 当前打开的那一场里的照片。rows 每张一行，是按 columns 顺序的数组：id、判决、拍摄时间（已加机身对时偏移）、章节、场和场内名次、近似重复组（没有 = null）、锐度（排序用）、对焦（focus：判虚焦用，低于 thresholds.focus 判虚焦）、曝光裁切、人脸质量、人脸数；最后的 extra 是个对象，只有该说的才有：reasons 废片理由、eyes_closed 几个人闭眼、changed_by 人工改判过（ai = AI 用 cull_set_verdicts 改的、user = 用户亲手改的；没有 = 自动判的）、client_pick 客户选中、client_note 客户备注（导入客户选择时文件名后面的话，比如「去路人」）、focus_estimated 对焦是老版本分析按锐度折算的。条件之间是 AND。分页：结果里有 next_cursor，原样传回 cursor 就是下一页（超文字上限时这页少于 limit、标 truncated）；翻页中间改了判决也不会漏看，会带 session_changed:true。要完整细节（EXIF、每张脸）用 cull_get_photos；要看图先用 cull_contact_sheet 成批看，再用 cull_preview_photos 细看。",
      "inputSchema":{"type":"object","properties":{
        "session":"$SESSION",
        "verdict":{"type":"array","items":{"type":"string","enum":["pick","usable","reject"]},"uniqueItems":true,"description":"只列这些判决"},
@@ -178,7 +178,7 @@ enum MCPToolDefs {
      "annotations":"$READ"},
 
     {"name":"cull_list_groups","title":"分组",
-     "description":"列出 app 当前打开的那一场里的分组和成员。chapter：章节，按时间断档分出来的大段落。scene：场，相邻间隔不超过 scene_gap 秒的一串连拍，也就是 app 里的「场」；组内有名次，#1 是推荐保留的那张。near_duplicate：近似重复，画面几乎一样的照片（phash）。每组给出成员 id、判决、名次、推荐的那张，以及这一场是否还没处理（pending；pending_only=true 只列这些场）。审连拍时先用它找组，再用 cull_preview_photos 看（一次最多 4 张）。",
+     "description":"列出 app 当前打开的那一场里的分组和成员。chapter：章节，按时间断档分出来的大段落。scene：场，相邻间隔不超过 scene_gap 秒的一串连拍，也就是 app 里的「场」；组内有名次，#1 是推荐保留的那张。near_duplicate：近似重复，画面几乎一样的照片（phash）。每组给出成员 id、判决、名次、推荐的那张，以及这一场是否还没处理（pending；pending_only=true 只列这些场）。审连拍时先用它找组，再用 cull_contact_sheet 看一整组、cull_preview_photos 细看拿不准的（一次最多 4 张）。",
      "inputSchema":{"type":"object","properties":{
        "session":"$SESSION",
        "kind":{"type":"string","enum":["chapter","scene","near_duplicate"]},
@@ -521,7 +521,29 @@ enum MCPToolDefs {
        "op_id":"$OP_ID",
        "inline":"$INLINE"},
       "required":["session"],"additionalProperties":false},
-     "annotations":"$WRITE"}
+     "annotations":"$WRITE"},
+
+    {"name":"cull_contact_sheet","title":"联系表",
+     "description":"一次看一批照片：把 app 当前打开的那一场里最多 30 张拼成一张图（联系表），每张下面写着编号、id 和判决。看很多张时先用它（一页 24 张约 2,400 token，逐张看要约 16,000），挑出拿不准的再用 cull_preview_photos 放大。选照片两种办法二选一：ids 指定这几张（按给的顺序排）；或者按条件选，条件和 cull_list_photos 一样，都不给就是整场，per_page 一页几张，结果里的 next_cursor 原样传回 cursor 看下一页（看完一页改了判决再翻也不会漏）。crop=face 每格只裁人脸，成批查闭眼、表情（没有脸的给整张）；一格只有两三百像素，判对焦还是用 cull_preview_photos 的 crop=face。结果的 rows 每张一行，按 columns 的顺序：n（图上的编号）、id、判决、场、场内名次（1 = 推荐保留的那张），最后的 extra 只有该说的才有（reasons 废片理由、eyes_closed 几个人闭眼、changed_by 谁改判的、client_pick 客户选中）；另有联系表文件的路径 file。出不了图的在图上是灰块，列在 failed_ids。",
+     "inputSchema":{"type":"object","properties":{
+       "session":"$SESSION",
+       "ids":{"type":"array","items":{"type":"string","minLength":1,"maxLength":128},"minItems":1,"maxItems":30,"uniqueItems":true,"description":"只看这几张；不能和下面的条件、per_page、cursor 一起用"},
+       "verdict":{"type":"array","items":{"type":"string","enum":["pick","usable","reject"]},"uniqueItems":true,"description":"只看这些判决"},
+       "reason":{"type":"string","enum":"$REASONS","description":"废片理由"},
+       "chapter":{"type":"integer","minimum":0,"description":"只看这一章（= cull_list_groups kind=chapter 的 key）"},
+       "scene":{"type":"integer","minimum":0,"description":"只看这一个场（一串连拍；= kind=scene 的 key）"},
+       "near_duplicate":{"type":"integer","minimum":0,"description":"只看这一个近似重复组（kind=near_duplicate 的 key）"},
+       "body":{"type":"string","maxLength":120,"description":"只看这台机身（型号或序列号）"},
+       "manual_only":{"type":"boolean","default":false,"description":"只看人工改判过的"},
+       "client_pick":{"type":"boolean","description":"true = 只看客户选中的，false = 只看没选中的；不给 = 不筛"},
+       "sort":{"type":"string","enum":["time","id","sharpness"],"default":"time"},
+       "per_page":{"type":"integer","minimum":4,"maximum":30,"default":24,"description":"一页几张；越少每张越大"},
+       "cursor":{"type":"string","maxLength":512,"description":"上一页结果里的 next_cursor，原样传回"},
+       "crop":{"type":"string","enum":["full","face"],"default":"full"},
+       "inline":"$INLINE",
+       "deadline_seconds":"$DEADLINE_30"},
+      "required":["session"],"additionalProperties":false},
+     "annotations":"$READ"}
     ]
     """#
 }

@@ -135,7 +135,7 @@ extension MCPSelfTest {
         let names = defs.compactMap { $0["name"] as? String }
         let album = ["collage_pages", "collage_move_photos", "collage_replace_photo", "collage_preflight", "collage_print_spec",
                      "collage_cover"]
-        check(Array(names.suffix(6)) == album, "相册整本的 6 个排在最后（25–30），不动旧编号：\(names.suffix(6))")
+        check(Array(names.dropFirst(24).prefix(6)) == album, "相册整本的 6 个排在 25–30，不动旧编号：\(names.dropFirst(24))")
         func def(_ name: String) -> [String: Any] { defs.first { $0["name"] as? String == name } ?? [:] }
         func annotation(_ name: String, _ key: String) -> Bool? { (def(name)["annotations"] as? [String: Any])?[key] as? Bool }
         func description(_ name: String) -> String { def(name)["description"] as? String ?? "" }

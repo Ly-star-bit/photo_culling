@@ -370,17 +370,17 @@ swift build -c release
 
 app 里的程序本身就是一个 MCP 服务器（`LabelGUI --mcp`，stdio），Claude Code、Antigravity 这类 AI agent 接上以后能看你的选片结果、替你改判、排拼图。**这一版只做实时**：你开着 app 时，AI 读的是 app 当前打开的那一场（app 内存里的状态，含还没存盘的改动），改判、导入客户选择、套模板、自己设计版式、一键成套、换封面、改字、换样式、存成方案和切方案、相册整本的翻页 / 加删挪锁跨页 / 挪照片 / 换照片 / 印厂规格 / 封面、导出图片和看版 PDF、撤销都交给 app 自己执行，你在窗口里当场看到，改判和改拼图 ⌘Z 照样能撤（存方案、导出不改拼图，不进撤销）；app 没开时只能看状态、列场次、列模板，其余工具一律回 `app_not_running`，请你自己打开 app —— **MCP 绝不会替你启动 app**。app 没开时读场次、出拼图成品图，以及让 AI 分析新文件夹，这一版都没有（app 开着时可以让 app 导出：`collage_export`）。
 
-### 30 个工具
+### 31 个工具
 
-app 没开时也能用的只有前 3 个；其余 27 个要 app 开着、而且 `session` 是 app 当前打开的那一场（不是就回 `session_not_open`，要换场次用 `app_open_session`）。
+app 没开时也能用的只有前 3 个；其余 28 个要 app 开着、而且 `session` 是 app 当前打开的那一场（不是就回 `session_not_open`，要换场次用 `app_open_session`）。
 
 | # | 工具 | 做什么 | app 没开时 |
 |---|---|---|---|
 | 1 | `app_status` 状态自检 | 版本、数据目录、app 开没开、能不能实时操作（`live.state`）、app 当前打开的场次（`live.open_session`）和页、各种上限、下一步做什么（`next`；菜单里关了实时操作时指那个菜单项，不再叫你「打开选片工具」）。AI 第一个调它 | 能用 |
 | 2 | `cull_list_sessions` 列出已分析的场次 | 侧栏「最近场次」里的场次（最多 15 场）：照片文件夹、张数、在不在线、是不是在受保护位置、是不是 app 当前打开的那一场 | 能用 |
-| 3 | `collage_list_templates` 拼图模板与成套 | 内置模板（分类、照片格数、要几张横图竖图）、一键成套、样式、色调、画布能填的值；`include` 里写 `layout_grammar` 拿设计版式的语法 | 能用 |
+| 3 | `collage_list_templates` 拼图模板与成套 | 内置模板（分类、照片格数、要几张横图竖图；一行一个，表头写在 `template_columns`）、一键成套、样式、色调、画布能填的值；`include` 里写 `layout_grammar` 拿设计版式的语法 | 能用 |
 | 4 | `cull_session_overview` 场次概览 | 精选 / 可用 / 废片各多少张、废片理由、阈值（判虚焦的线是 `thresholds.focus`，旧的 `sharpness` 键没有了）、章节（最多 60 章，多了标 `chapters_truncated`、`chapters_total` 写一共几章、带同名警告，余下的用第 7 个 `kind=chapter` 翻）、场和近似重复、还没处理的场、多机身对时；XMP 待更新几张（`xmp.stale_count`：上次写 XMP 之后判决、星级或客户选中变了的，过期了带 `xmp_stale` 警告；其中同名不同格式共用一个 .xmp、app 写不了的单独报 `shared_sidecar_count`；`xmp.written` 为 false 是这一场还没写过；`xmp.last_written` 是上次写的时间，老版本写的没记就没有；上次写 XMP 的记录 xmp_state.json 读不进来时 `written`、`stale_count`、`shared_sidecar_count` 都是 null、`xmp.unknown` 写原因，带 `xmp_state_unknown` 警告：说不清过期了几张，不是没写过）、人工改判里 AI 改的有几张（`ai_override_count`）、设置（去重只管这一场 `dedupe_scope=session`，每章节最少保留所有场次通用 `min_keepers_scope=all_sessions`） | `app_not_running` |
-| 5 | `cull_list_photos` 列照片 | 按条件列照片，每张一行（判决、理由、时间、场、锐度（排序用）、对焦 `focus`（判虚焦看它，低于 `thresholds.focus` 判虚焦；老版本分析的按锐度折算，带 `focus_estimated`）、人脸和闭眼、是否人工改判……；`changed_by` 是 `ai` = AI 改的、`user` = 你亲手改的；客户选中的带 `client_pick`，有客户备注的带 `client_note`），分页。条件里 `reason` 只认 9 个固定的废片理由（虚焦、闭眼、曝光裁切……，写错回 `invalid_argument` 并列出能填的，以前是悄悄回 0 张），`client_pick` 给 true 只列客户选中的、false 只列没选中的 | `app_not_running` |
+| 5 | `cull_list_photos` 列照片 | 按条件列照片，每张一行（判决、时间、场、锐度（排序用）、对焦 `focus`（判虚焦看它，低于 `thresholds.focus` 判虚焦）、人脸……；表头 `columns` 只写一次，每行是按它排的数组，几百张的场次省下约三分之二的字数）；行尾的 `extra` 只写少数照片才有的：废片理由 `reasons`、闭眼人数 `eyes_closed`、谁改判的 `changed_by`（`ai` = AI 改的、`user` = 你亲手改的，没有 = 自动判的）、客户选中 `client_pick`、客户备注 `client_note`、`focus_estimated`（对焦是老版本分析按锐度折算的）。分页：AI 看完一页改了判决再翻，也不会漏看。条件里 `reason` 只认 9 个固定的废片理由（虚焦、闭眼、曝光裁切……，写错回 `invalid_argument` 并列出能填的，以前是悄悄回 0 张），`client_pick` 给 true 只列客户选中的、false 只列没选中的 | `app_not_running` |
 | 6 | `cull_get_photos` 照片详情 | 1–20 张的完整分析：EXIF、每张脸的位置和睁闭眼、复审结果、人工改判（AI 改的带 `ai_override`：哪一次、什么时候、改之前是什么）、客户选中和客户备注（`client_note`：客户回复里文件名后面的修图要求，有才给） | `app_not_running` |
 | 7 | `cull_list_groups` 分组 | 章节、场（一串连拍，带名次和推荐的那张）、近似重复组的成员；`kind=scene` 时 `pending_only:true` 只列还要人取舍的场（别的 `kind` 带它回 `invalid_argument`） | `app_not_running` |
 | 8 | `cull_preview_photos` 看照片 | 1–4 张缩小预览（内联图片）；`crop=face` 从原图按主脸裁一块放大，看眼睛和对焦，和连拍挑选里的放大同一个算法 | `app_not_running` |
@@ -406,6 +406,7 @@ app 没开时也能用的只有前 3 个；其余 27 个要 app 开着、而且 
 | 28 | `collage_preflight` 导出前检查 | = 「导出 ▾」里的「导出前检查」：整本过一遍，`blocks`（拦：空照片格、原图读不了（`source`：移动硬盘没接、文件挪走了，导出只能用预览图）、放大超过 150%、套了印厂规格时页数不合规、同一张用了两次、胶装时脸压中缝带 / 照片横跨中缝（`fold_cross`）/ 字压进中缝带、封面上的空照片格 / 放大过头 / 原图读不了、书脊宽是按别的页数填的（`spine`））和 `reminders`（提醒：放大 120–150%、没套印厂规格时的页数、平铺时脸压中缝、字出安全区、没铺进出血、首尾单页、占位正文、封面放大 120–150% / 书脊是估的 / 太窄 / 脸贴着书脊）分开，各列前 30 条（总数在 `block_count`、`warn_count`），每条带种类 `kind`、跨页号、格子和照片；顶层的 `warnings` 是这次调用本身的提示（比如路人信息还没算完的 `hints_pending`），不是那几条提醒。`pages` 给了看只导那几个跨页时导出按钮会不会问（`export_would_ask`）。只读 | `app_not_running` |
 | 29 | `collage_print_spec` 印厂规格 | = 「文档 › 画布」相册那一节：不给参数读现在的规格和能套的规格表；`spec` 套一套（尺寸、出血、装订、页数规则一起换），`min_pages` / `max_pages` / `page_step` / `single_ends` / `color` / `jpeg_quality` / `fold_mm` 单独改规则，`auto` 改回自动。内置的都是保守默认，照印厂给的改；不新建规格。一步撤销 | `app_not_running` |
 | 30 | `collage_cover` 相册封面 | = 「文档 › 封面」：不给参数读封面；`action` 是 `make`（主图用扉页那张）/ `remake` / `remove` / `edit` / `done`（进 / 出封面编辑，不进撤销）；书脊宽（印厂给的数，或 `spine_auto` 按页数估）、包边、板厚、纸厚、书脊上的字、封底照片和一行字。读回来的 `spine_pages` 是填书脊宽那一刻这本是多少 P（书脊是估的、v1.31.0 以前填的是 null），`spine_stale` 为 true = 填完以后加减过跨页（导出前检查会拦；照印厂按现在页数给的数再填一次 `spine_mm` 就消）。有封面时预览图是整张封面（封底 \| 书脊 \| 封面）。一步撤销 | `app_not_running` |
+| 31 | `cull_contact_sheet` 联系表 | 一次看一批：最多 30 张（默认一页 24 张）拼成一张图，每张下面写编号、文件名和判决。选照片和 `cull_list_photos` 同一套条件，可以翻页，也可以给 `ids` 指定几张；`crop=face` 每格只裁人脸，成批查闭眼和表情（判对焦还是用第 8 个工具细看）。看几百张时先用它，300 张大约 13 次、3 万 token（逐张看要 75 次、约 20 万）。整张的只用分析预览，不读原图；裁脸时预览不够清楚才从原图取，照片在受系统隐私保护的位置时一律不读原图 | `app_not_running` |
 
 **编辑封面时的「当前页」**：编辑封面（跨页条最前面那张「封面」卡，或 `collage_cover action=edit`）时 app 的「当前页」是封面那一块：`collage_get_state` 照实报（`editing_cover: true`、`page_kind: cover`），`collage_replace_photo` 换的是封面的格子；`collage_set_layout`、`collage_auto_layout`、`collage_apply_template` 和 `collage_set_text` 的 `cell_text` 回 `invalid_state`（它们按跨页的画布算格子，套到封面上会算错）；`collage_pages`、`collage_move_photos` 先退出封面编辑再按跨页号做。
 
@@ -477,7 +478,7 @@ exec "/Applications/选片工具.app/Contents/MacOS/LabelGUI" --mcp "$@"
 
 ### 审批
 
-Claude Code 交互模式下，每个工具第一次调用都会问你。建议 10 个读工具（第 1–9 个和第 28 个）和 19 个写工具（第 11–27、29、30 个）选「以后不再问」：写的改动当场出现在你眼前，改判、导入客户选择和改拼图（含跨页、封面、印厂规格）一步 ⌘Z 能撤（存方案、导出、翻页不改拼图，不进撤销；存错的方案在方案栏里右键删掉；导入客户选择默认只预览、不标）。**`app_open_session` 保持每次问**：切场次会清掉 app 里这一场的判决和拼图撤销记录；原件读不出来、只在内存里的改动也会丢。想一次配好，在 Claude Code 的设置（`~/.claude/settings.json`，或者项目里的 `.claude/settings.json`）里放行这 29 个（合并进文件里已有的 `permissions.allow`，别整个文件覆盖）：
+Claude Code 交互模式下，每个工具第一次调用都会问你。建议 11 个读工具（第 1–9 个、第 28 个和第 31 个）和 19 个写工具（第 11–27、29、30 个）选「以后不再问」：写的改动当场出现在你眼前，改判、导入客户选择和改拼图（含跨页、封面、印厂规格）一步 ⌘Z 能撤（存方案、导出、翻页不改拼图，不进撤销；存错的方案在方案栏里右键删掉；导入客户选择默认只预览、不标）。**`app_open_session` 保持每次问**：切场次会清掉 app 里这一场的判决和拼图撤销记录；原件读不出来、只在内存里的改动也会丢。想一次配好，在 Claude Code 的设置（`~/.claude/settings.json`，或者项目里的 `.claude/settings.json`）里放行这 30 个（合并进文件里已有的 `permissions.allow`，别整个文件覆盖）：
 
 ```json
 {"permissions":{"allow":[
@@ -490,7 +491,7 @@ Claude Code 交互模式下，每个工具第一次调用都会问你。建议 1
   "mcp__xuanpian__collage_open_variant", "mcp__xuanpian__collage_export", "mcp__xuanpian__collage_set_layout",
   "mcp__xuanpian__collage_auto_layout", "mcp__xuanpian__cull_import_client_picks", "mcp__xuanpian__collage_pages",
   "mcp__xuanpian__collage_move_photos", "mcp__xuanpian__collage_replace_photo", "mcp__xuanpian__collage_preflight",
-  "mcp__xuanpian__collage_print_spec", "mcp__xuanpian__collage_cover"
+  "mcp__xuanpian__collage_print_spec", "mcp__xuanpian__collage_cover", "mcp__xuanpian__cull_contact_sheet"
 ]}}
 ```
 
@@ -502,7 +503,7 @@ Claude Code 交互模式下，每个工具第一次调用都会问你。建议 1
 |---|---|---|
 | `LABELGUI_DATA_DIR` | 不设（`~/Library/Application Support/选片工具`） | 换数据目录，测试用。**MCP 配置里别设**：设了以后 MCP 找的是那个目录的锁和连接，和你开着的 app 对不上，app 明明开着却是 `not_running`（`app_status` 会多一条 `data_dir_override` 警告） |
 | `LABELGUI_MCP_OUT` | `~/Pictures/xuanpian-mcp` | 预览存在哪（绝对路径），只用里面的 `previews/`。空目录、或者带 `.xuanpian-mcp` 标记的目录才用（不空又没标记的不用，免得清理删到你的文件）；不能在受保护位置、数据目录、照片文件夹里。不能用时图照常内联、带一条警告（`inline:false` 时回 `output_dir_unusable`） |
-| `LABELGUI_MCP_DEADLINE_SEC` | 50 | `deadline_seconds` 的上限（秒，5–600）。只有看照片（默认 30）、一键成套和换封面（默认 50）三个工具有这个参数；AI 没传时用的默认值也不超过它（和工具定义里写的 default 一样）；其余读写都是 10 秒，不受它管 |
+| `LABELGUI_MCP_DEADLINE_SEC` | 50 | `deadline_seconds` 的上限（秒，5–600）。只有要出图、要重排的工具有这个参数：看照片、联系表、导出前检查（默认 30），一键成套、换封面、设计版式、引擎排版、导出、相册翻页 / 改跨页和挪照片（默认 50）；AI 没传时用的默认值也不超过它（和工具定义里写的 default 一样）；其余读写都是 10 秒，不受它管 |
 | `LABELGUI_MCP_INLINE_KB` | 600 | 一次调用里内联图片的合计上限（KB，最大 20000）；超了的那几张不给图，标 `truncated:true` |
 | `LABELGUI_MCP_TEXT_MAX` | 20000 | 文字结果的长度上限（字符，1000–1000000；小于 1000 按默认）；超了就少给几条、标 `truncated:true`（列照片、分组带 `next_cursor` 接着翻；场次概览的章节、`collage_get_state` 的 `tray_photos` 也按它截，各带一条警告说怎么接着拿） |
 | `LABELGUI_MCP_LIVE` | 不设（开） | `0` = 只注册 app 没开也能用的 3 个工具，从不连 app：保证 AI 碰不到开着的 app |

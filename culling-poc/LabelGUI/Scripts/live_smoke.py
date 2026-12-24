@@ -531,6 +531,30 @@ def status(env):
     return body or {}, ms
 
 
+def photo_rows(body):
+    """cull_list_photos / cull_contact_sheet 的数组行按 columns 还原成字典；extra 里的并进来，没写的就是默认（没有理由、没人改判）。"""
+    cols = (body or {}).get("columns") or []
+    out = []
+    for r in (body or {}).get("rows") or []:
+        d = dict(zip(cols, r))
+        extra = d.pop("extra", None) or {}
+        d.update({"reasons": [], "eyes_closed": 0}, **extra)
+        d["manual"] = "changed_by" in d
+        out.append(d)
+    return out
+
+
+def template_rows(body):
+    """collage_list_templates 的 templates 按 template_columns 还原成字典。"""
+    cols = (body or {}).get("template_columns") or []
+    out = []
+    for r in (body or {}).get("templates") or []:
+        d = dict(zip(cols, r))
+        d.update({k: True for k in d.pop("extra", None) or []})
+        out.append(d)
+    return out
+
+
 def err_code(body):
     return ((body or {}).get("error") or {}).get("code")
 
@@ -540,13 +564,13 @@ APP_TOOLS = ["cull_session_overview", "cull_list_photos", "cull_get_photos", "cu
              "collage_run_kit", "collage_next_cover", "collage_set_text", "collage_set_style", "app_undo",
              "collage_save_variant", "collage_open_variant", "collage_export", "collage_set_layout", "collage_auto_layout",
              "cull_import_client_picks", "collage_pages", "collage_move_photos", "collage_replace_photo", "collage_preflight",
-             "collage_print_spec", "collage_cover"]
-# hello 里的 capabilities（§10.4 的 12 个 + 方案栏的 2 个 + 导出 + 设计版式的 2 个 + 导入客户选择 + 相册整本的 6 个，按名字排）
+             "collage_print_spec", "collage_cover", "cull_contact_sheet"]
+# hello 里的 capabilities（§10.4 的 12 个 + 方案栏的 2 个 + 导出 + 设计版式的 2 个 + 导入客户选择 + 相册整本的 6 个 + 联系表，按名字排）
 ALL_CAPS = sorted(["cull.read", "cull.preview", "collage.state", "session.open", "cull.set_verdicts", "cull.show",
                    "collage.apply_template", "collage.run_kit", "collage.next_cover", "collage.set_text", "collage.set_style",
                    "undo", "collage.save_variant", "collage.open_variant", "collage.export", "collage.set_layout",
                    "collage.auto_layout", "cull.import_client_picks", "collage.pages", "collage.move_photos",
-                   "collage.replace_photo", "collage.preflight", "collage.print_spec", "collage.cover"])
+                   "collage.replace_photo", "collage.preflight", "collage.print_spec", "collage.cover", "cull.contact_sheet"])
 
 
 def minimal_args(tool, session):
@@ -2544,7 +2568,7 @@ __attribute__((constructor)) static void init(void) {
         if ref and ref.get("per_photo"):
             rows = []
             _, p_, _ = mcp_call(env, "cull_list_photos", {"session": KEY, "sort": "id", "limit": 100})
-            rows = (p_ or {}).get("rows") or []
+            rows = photo_rows(p_)
             mine = {r["id"]: (r["verdict"], ",".join(r["reasons"]) or "-") for r in rows}
             check(mine == ref["per_photo"], f"cull_list_photos 每张的判决和理由 = --per-photo（{len(mine)} 张）")
         # 优化分析 MC-04：小数写最短（r3 过的锐度、人脸质量不再是 0.63700000000000001 这种 17 位）
@@ -2561,7 +2585,7 @@ __attribute__((constructor)) static void init(void) {
                 a["cursor"] = cur
             _, p_, _ = mcp_call(env, "cull_list_photos", a)
             p_ = p_ or {}
-            seen += [r["id"] for r in p_.get("rows") or []]
+            seen += [r["id"] for r in photo_rows(p_)]
             if p_.get("session_changed"):
                 changed_at = changed_at or n_pages
             n_pages += 1
@@ -2574,8 +2598,9 @@ __attribute__((constructor)) static void init(void) {
               f"cull_list_photos limit=5 顺着 cursor 翻 {n_pages} 页：21 个 id 各出现一次（{len(seen)} 个、{len(set(seen))} 个不同）；"
               f"第 2 页之后在宿主里改判一张 → 下一页 session_changed:true（第 {changed_at} 页）")
         _, p_, _ = mcp_call(env, "cull_list_photos", {"session": KEY, "manual_only": True})
-        check([r["id"] for r in (p_ or {}).get("rows") or []] == [seen[0]] and p_["rows"][0]["verdict"] == "reject"
-              and p_["rows"][0]["manual"] is True, "manual_only：刚才改判的那一张，reject、manual:true（读的是内存，不等落盘）")
+        mo = photo_rows(p_)
+        check([r["id"] for r in mo] == [seen[0]] and mo[0]["verdict"] == "reject" and mo[0].get("changed_by") == "user",
+              "manual_only：刚才改判的那一张，reject、changed_by user（读的是内存，不等落盘）")
         _, gp, _ = mcp_call(env, "cull_get_photos", {"session": KEY, "ids": ["DSCF7208", "NOPE-1", "DSCF7208"]})
         ph = ((gp or {}).get("photos") or [{}])[0]
         check((gp or {}).get("missing_ids") == ["NOPE-1"] and len(gp.get("photos") or []) == 1
@@ -2605,7 +2630,7 @@ __attribute__((constructor)) static void init(void) {
             _, p_, _ = mcp_call(env_t, "cull_list_photos", a)
             p_ = p_ or {}
             trunc = trunc or p_.get("truncated") is True
-            seen_t += [r["id"] for r in p_.get("rows") or []]
+            seen_t += [r["id"] for r in photo_rows(p_)]
             cur = p_.get("next_cursor")
             n_t += 1
             if not cur:
@@ -2624,10 +2649,10 @@ __attribute__((constructor)) static void init(void) {
         # 36 场次：别的场次 → session_not_open；用户切到空文件夹以后旧场次的读也是 session_not_open
         reads = [("cull_session_overview", {}), ("cull_list_photos", {}), ("cull_get_photos", {"ids": ["DSCF7208"]}),
                  ("cull_list_groups", {"kind": "scene"}), ("cull_preview_photos", {"ids": ["DSCF7208"]}),
-                 ("collage_get_state", {"include_preview": False})]
+                 ("collage_get_state", {"include_preview": False}), ("cull_contact_sheet", {})]
         other = [mcp_call(env, t, dict(a, session="0123456789abcdef"))[1] for t, a in reads]
         check(all(err_code(b) == "session_not_open" and ((b["error"].get("data") or {}).get("open_session") or {}).get("session") == KEY
-                  for b in other), f"6 个读工具带别的场次 → session_not_open，data.open_session 对 {[err_code(b) for b in other]}")
+                  for b in other), f"{len(reads)} 个读工具带别的场次 → session_not_open，data.open_session 对 {[err_code(b) for b in other]}")
         sw = test_call(h, "test.switch_session", {"photo_dir": EMPTY_PHOTOS}).get("result") or {}
         old = [mcp_call(env, t, dict(a, session=KEY))[1] for t, a in reads]
         _, ov_e, _ = mcp_call(env, "cull_session_overview", {"session": EMPTY_PHOTOS})
@@ -2707,6 +2732,47 @@ __attribute__((constructor)) static void init(void) {
         check(((pm or {}).get("images") or [{}])[0].get("source") == "original"
               and "preview_file_missing" in [w.get("code") for w in (pm or {}).get("warnings") or []],
               "分析预览不在了：从原图现解（source original）、warning preview_file_missing")
+        # 联系表：6 张拼成一张图；翻页；裁脸从原图取；预览没有的从原图补；条件选不中一张不算错
+        before = state(hs)["original_opens"]["count"]
+        res, cs_, ms_c = mcp_full(env, "cull_contact_sheet", {"session": sk})
+        blk = image_blocks(res)
+        cs_ = cs_ or {}
+        rows_c = photo_rows(cs_)
+        check(len(blk) == 1 and blk[0][:2] == b"\xff\xd8" and cs_.get("bytes") == len(blk[0]) and len(blk[0]) <= 600 * 1024
+              and max(cs_.get("width", 0), cs_.get("height", 0)) <= 1568 and cs_.get("height", 9999) <= 1176
+              and [r["n"] for r in rows_c] == list(range(1, 7)) and sorted(r["id"] for r in rows_c) == sorted(syn["ids"])
+              and cs_.get("total") == 6 and cs_.get("next_cursor") is None and cs_.get("failed_ids") == []
+              and re.search(r"/previews/[0-9a-f]{16}/[0-9a-f]{16}-contact-sheet-\d+-full\.jpg$", cs_.get("file") or "")
+              and open(cs_["file"], "rb").read() == blk[0] and state(hs)["original_opens"]["count"] == before,
+              f"联系表：6 张一张图 {cs_.get('width')}×{cs_.get('height')}、{len(blk[0]) // 1024 if blk else 0} KB，编号 1–6，"
+              f"和存的文件逐字节相同，一张原图都没读（{ms_c:.0f} ms）")
+        got_c, cur_c, n_c = [], None, 0
+        while n_c < 5:
+            _, p_c, _ = mcp_call(env, "cull_contact_sheet", dict({"session": sk, "per_page": 4}, **({"cursor": cur_c} if cur_c else {})))
+            got_c.append([r["id"] for r in photo_rows(p_c)])
+            cur_c = (p_c or {}).get("next_cursor")
+            n_c += 1
+            if not cur_c:
+                break
+        check([len(x) for x in got_c] == [4, 2] and sum(got_c, []) == [r["id"] for r in rows_c], f"联系表 per_page=4：两页 {got_c}，合起来和整页一样")
+        res, cf_, ms_f = mcp_full(env, "cull_contact_sheet", {"session": sk, "ids": [syn["ids"][3], "NOPE", syn["ids"][1]], "crop": "face",
+                                                              "inline": False})
+        cf_ = cf_ or {}
+        check(not image_blocks(res) and (cf_.get("file") or "").endswith("-face.jpg") and os.path.isfile(cf_["file"])
+              and [r["id"] for r in photo_rows(cf_)] == [syn["ids"][3], syn["ids"][1]] and cf_.get("missing_ids") == ["NOPE"]
+              and state(hs)["original_opens"]["count"] > before,
+              f"联系表 crop=face + ids + inline:false：按给的顺序、不存在的进 missing_ids、只给文件，预览不够大的从原图裁（{ms_f:.0f} ms）")
+        os.rename(moved, moved + ".away")
+        _, cm_, _ = mcp_call(env, "cull_contact_sheet", {"session": sk})
+        os.rename(moved + ".away", moved)
+        check((cm_ or {}).get("failed_ids") == [] and "preview_file_missing" in [w.get("code") for w in (cm_ or {}).get("warnings") or []],
+              "联系表：有一张的分析预览不在了 → 从原图补上、warning preview_file_missing")
+        res, c0_, _ = mcp_full(env, "cull_contact_sheet", {"session": sk, "scene": 999999})
+        _, cn_, _ = mcp_call(env, "cull_contact_sheet", {"session": sk, "ids": ["NOPE"]})
+        _, cb_, _ = mcp_call(env, "cull_contact_sheet", {"session": sk, "ids": syn["ids"][:2], "verdict": ["pick"]})
+        check((c0_ or {}).get("total") == 0 and (c0_ or {}).get("rows") == [] and not image_blocks(res) and err_code(c0_) is None
+              and err_code(cn_) == "photo_not_found" and err_code(cb_) == "invalid_argument",
+              "联系表：条件选不中 → 0 张、没有图、不报错；ids 都不存在 → photo_not_found；ids 和条件一起给 → invalid_argument")
         # 34 并发：每轮同时发 4 个带 >120 KB 图的调用，5 轮，0 损坏（R3 #263 的场景，现在经过桥）
         m = Mcp(env)
         m.initialize()
@@ -2861,6 +2927,11 @@ __attribute__((constructor)) static void init(void) {
             key_ = syn_keys[photos_dir]
             _, fb, _ = mcp_call(envp, "cull_preview_photos", {"session": key_, "ids": [syn["ids"][3]], "crop": "face"})
             _, bb, _ = mcp_call(envp, "cull_preview_photos", {"session": key_, "ids": [syn["ids"][2]], "max_edge": 1568})
+            # 联系表也一样：裁脸、其中一张的预览文件又没有 → 那格是灰块、列在 failed_ids，原图一次都不碰
+            gone_ = os.path.join(data_dir, "sessions", key_, "previews", syn["ids"][0] + ".jpg")
+            os.rename(gone_, gone_ + ".away")
+            sres, sb, _ = mcp_full(envp, "cull_contact_sheet", {"session": key_, "crop": "face"})
+            os.rename(gone_ + ".away", gone_)
             opens = (state(hp).get("original_opens") or {}).get("count") if hp.alive() else None
             alive = hp.alive()
             hp.term()
@@ -2868,8 +2939,10 @@ __attribute__((constructor)) static void init(void) {
             bi = ((bb or {}).get("images") or [{}])[0]
             ok = (alive and opens == 0 and fi.get("source") == "preview" and fi.get("crop") == "face"
                   and "protected_location" in [w.get("code") for w in (fb or {}).get("warnings") or []]
-                  and bi.get("source") == "preview" and max(bi.get("width", 0), bi.get("height", 0)) == 1024)
-            return ok, (alive, opens, fi.get("source"), bi.get("source"))
+                  and bi.get("source") == "preview" and max(bi.get("width", 0), bi.get("height", 0)) == 1024
+                  and len(image_blocks(sres)) == 1 and (sb or {}).get("failed_ids") == [syn["ids"][0]]
+                  and "protected_location" in [w.get("code") for w in (sb or {}).get("warnings") or []])
+            return ok, (alive, opens, fi.get("source"), bi.get("source"), (sb or {}).get("failed_ids"))
 
         ok_a, info_a = protected_case("F33-prefix", syn["dir"], fresh_copy(syn["data"], "F33a"),
                                       {"LABELGUI_LIVE_TEST_PROTECTED_PREFIX": syn["dir"]})
@@ -2974,7 +3047,7 @@ __attribute__((constructor)) static void init(void) {
             return os.stat(p_).st_mtime_ns if os.path.exists(p_) else None
 
         _, rows, _ = mcp_call(env, "cull_list_photos", {"session": KEY, "sort": "id", "limit": 100})
-        rows = (rows or {}).get("rows") or []
+        rows = photo_rows(rows)
         vid = next(r["id"] for r in rows if r["verdict"] != "pick" and not r.get("manual"))
         ids2 = [rows[0]["id"], rows[1]["id"]]
 
@@ -3008,7 +3081,7 @@ __attribute__((constructor)) static void init(void) {
 
         # ---------- 第 4、37 条 套模板：一步拼图撤销、collage.json 回复到达时已写好、带预览；三种写法找到的模板对
         _, lt, _ = mcp_call(env, "collage_list_templates", {"include": ["templates"]})
-        tpls = (lt or {}).get("templates") or []
+        tpls = template_rows(lt)
         cats = []
         for t_ in tpls:
             if t_["category"] not in cats:
@@ -3670,8 +3743,8 @@ __attribute__((constructor)) static void init(void) {
         # 优化分析 MC-02：备注读得回来（cull_get_photos / cull_list_photos 的行带 client_note，有才给）；按客户选中筛
         _, cp_t, _ = mcp_call(envm, "cull_list_photos", {"session": KEY, "client_pick": True, "limit": 100})
         _, cp_f, _ = mcp_call(envm, "cull_list_photos", {"session": KEY, "client_pick": False, "limit": 100})
-        rows_t = {r["id"]: r for r in (cp_t or {}).get("rows") or []}
-        rows_f = (cp_f or {}).get("rows") or []
+        rows_t = {r["id"]: r for r in photo_rows(cp_t)}
+        rows_f = photo_rows(cp_f)
         g_mid, g_mid2 = m_row(mid), m_row(mid2)
         check(g_mid.get("client_note") == "去路人" and g_mid2.get("client_note") == "瘦脸"
               and {mid, mid2} <= set(rows_t) and all(r.get("client_pick") is True for r in rows_t.values())
@@ -3771,7 +3844,7 @@ __attribute__((constructor)) static void init(void) {
         sc = mw("cull_set_verdicts", {"changes": chg})
         s_b = state(hm2)
         _, sp_, _ = mcp_call(envm, "cull_list_photos", {"session": KEY, "scene": big["key"], "limit": 100})
-        got_sc = {r["id"]: (r["verdict"], r.get("changed_by")) for r in (sp_ or {}).get("rows") or []}
+        got_sc = {r["id"]: (r["verdict"], r.get("changed_by")) for r in photo_rows(sp_)}
         want_sc = {i: ("pick" if i == keep_id else "reject", "ai") for i in sc_ids}
         to = sc.get("changed_to") or {}
         check(sorted(sc.get("changed") or []) == sorted(sc_ids) and sc.get("missing_ids") == ["NOPE-7"]
@@ -4588,7 +4661,7 @@ __attribute__((constructor)) static void init(void) {
     check(err_code(r37) == "invalid_argument" and "36" in ((r37.get("error") or {}).get("message") or ""),
           f"37 格：invalid_argument（一页最多 36 格）（{err_code(r37)}）")
     _, lt_l, _ = mcp_call(envl, "collage_list_templates", {"include": ["templates"]})
-    sheets = [t["name"] for t in (lt_l or {}).get("templates") or [] if t.get("contact_sheet")]
+    sheets = [t["name"] for t in template_rows(lt_l) if t.get("contact_sheet")]
     if sheets:
         lw("collage_apply_template", {"template": sheets[0]})
         g_sheet = lget()

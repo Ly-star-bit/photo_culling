@@ -47,6 +47,7 @@ enum CullMCPSelfTest {
         unparsedWarningChecks(check)
         squintChecks(check)
         sceneChecks(check)
+        pagingChecks(check)
         overrideFuzzChecks(check)
         for f in failures { print("FAIL " + f) }
         if failures.isEmpty {
@@ -58,6 +59,53 @@ enum CullMCPSelfTest {
     }
 
     typealias Check = (Bool, @autoclosure () -> String) -> Void
+
+    /// 列照片、联系表的翻页：AI 看完一页「可用」的、把其中几张改成废片再翻下一页，剩下的一张都不能漏、也不重复。
+    /// 以前 cursor 只记第几张：改掉 k 张，后面就跳过去 k 张，没有任何提示。
+    static func pagingChecks(_ check: Check) {
+        for kind in ["photos", "sheet"] {
+            for sort in ["time", "id", "sharpness"] {
+                let store = open()
+                let session = BatchStore.sessionKey(for: photoDir)
+                store.applyAIOverrides(store.items.map { (id: $0.id, verdict: .usable) }, opID: "op-page-0", tool: "cull_set_verdicts")
+                let all = store.items.map(\.id)
+                var seen: [String] = []
+                var args: [String: Any] = ["verdict": ["usable"], "sort": sort]
+                var flagged = 0
+                var pages = 0
+                while pages < 50 {
+                    guard case .success(let sel) = MCPReadModel.select(store, kind: kind, session: session, args: args, limit: 4) else {
+                        check(false, "翻页 \(kind) \(sort)：第 \(pages + 1) 页出错")
+                        return
+                    }
+                    pages += 1
+                    seen += sel.page.map(\.id)
+                    if sel.changed { flagged += 1 }
+                    guard let next = sel.cursor(sel.page.count) as? String else { break }
+                    args["cursor"] = next
+                    // 这一页改掉三张（含最后那张：下一页就是接在它后面的）
+                    store.applyAIOverrides(sel.page.suffix(3).map { (id: $0.id, verdict: .reject) }, opID: "op-page-\(pages)", tool: "cull_set_verdicts")
+                }
+                check(seen.count == all.count && Set(seen) == Set(all) && flagged == pages - 1,
+                      "翻页 \(kind) · \(sort)：每页改掉 3 张再翻，\(all.count) 张各看到一次（看到 \(seen.count) 张、\(pages) 页、提示变过 \(flagged) 次）")
+            }
+        }
+        // 列表行：表头和每行对得上；没有要说的就不带 extra
+        let store = open()
+        let sizes = store.groupSizes
+        for item in store.items {
+            let full = MCPReadModel.row(item, store, groupSizes: sizes)
+            let packed = MCPReadModel.compactRow(item, store, groupSizes: sizes)
+            let extra = packed.count == MCPReadModel.photoColumns.count ? packed.last as? [String: Any] ?? [:] : [:]
+            let reasons = extra["reasons"] as? [String] ?? []
+            let closed = extra["eyes_closed"] as? Int ?? 0
+            let ok = packed.count >= MCPReadModel.photoColumns.count - 1 && packed[0] as? String == item.id
+                && packed[1] as? String == full["verdict"] as? String && packed[2] as? String == full["capture_time"] as? String
+                && packed[4] as? Int == item.take && packed[11] as? Int == item.faceCount
+                && reasons == item.rejectReasons && closed == full["eyes_closed"] as? Int
+            check(ok, "列表行 \(item.id)：\(packed)")
+        }
+    }
 
     /// 改判的局部重算（BatchStore.applyOverrideChange）：乱改 600 步（单张、多张、定案、接受推荐、恢复自动、撤销，中途拨
     /// 去重开关和对焦线），无头时每一步局部重算完都会整场重算一遍对账，对不上进程直接退出 70 —— 能跑到这里的检查就是都对上了。

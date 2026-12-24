@@ -13,6 +13,54 @@ extension MCPSelfTest {
         cursorChecks(check)
         outputChecks(check)
         bytesChecks(check)
+        sheetChecks(check)
+    }
+
+    /// 联系表的排版（ContactSheetJob.layout）、裁脸的框、`--mcp` 一侧的结果：纯函数，不解码图片。
+    private static func sheetChecks(_ check: Check) {
+        // 横、竖、混排、全景、比例坏掉的、一张到三十张：每张都在画布里、不重叠、从左到右从上到下、每行一样高、不超过上限
+        var sets: [(String, [Double])] = [("30 张横图", Array(repeating: 1.5, count: 30)), ("30 张竖图", Array(repeating: 2.0 / 3, count: 30)),
+                                          ("30 张全景", Array(repeating: 12, count: 30)), ("30 张长条", Array(repeating: 0.05, count: 30)),
+                                          ("比例坏掉的", [.nan, .infinity, -1, 0, 1.5])]
+        for n in [1, 2, 3, 4, 5, 7, 12, 21, 24, 30] {
+            sets.append(("\(n) 张混排", (0..<n).map { [1.5, 0.667, 1.0, 1.78, 0.8][($0 * 7 + n) % 5] }))
+        }
+        for (label, aspects) in sets {
+            let plan = ContactSheetJob.layout(aspects: aspects)
+            let strip = CGFloat(ContactSheetJob.label)
+            let page = CGRect(x: 0, y: 0, width: plan.width, height: plan.height)
+            var bad: [String] = []
+            if plan.cells.count != aspects.count { bad.append("少了格子 \(plan.cells.count)") }
+            if plan.width > ContactSheetJob.maxWidth || plan.height > ContactSheetJob.maxHeight { bad.append("画布 \(plan.width)×\(plan.height)") }
+            for (i, cell) in plan.cells.enumerated() {
+                // 连同下面写字的那一条
+                let full = CGRect(x: cell.minX, y: cell.minY, width: cell.width, height: cell.height + strip)
+                if !page.contains(full) || cell.width < 20 || cell.height < 60 { bad.append("第 \(i + 1) 格 \(cell)") }
+                guard i > 0 else { continue }
+                let last = plan.cells[i - 1]
+                let sameRow = cell.minY == last.minY && cell.minX >= last.maxX
+                let nextRow = cell.minY >= last.maxY + strip && cell.minX == plan.cells[0].minX
+                if !(sameRow || nextRow) || cell.height != last.height { bad.append("第 \(i + 1) 格接不上前一格") }
+            }
+            check(bad.isEmpty, "联系表排版 · \(label)：\(bad.prefix(3))")
+        }
+        let six = ContactSheetJob.layout(aspects: Array(repeating: 1.5, count: 6))
+        let thirty = ContactSheetJob.layout(aspects: Array(repeating: 1.5, count: 30))
+        check(six.cells[0].width > thirty.cells[0].width * 1.8, "一页张数少，每张就大：6 张 \(six.cells[0].width)、30 张 \(thirty.cells[0].width)")
+        // 裁脸：一圈按像素算（3:2 横图上归一化的横向边距要窄），夹在画面里；几张脸取并集；没有脸、框坏了 = nil
+        let one = ContactSheetJob.faceRegion([[0.4, 0.4, 0.5, 0.55]], aspect: 1.5) ?? .zero
+        let padX = Double(0.4 - one.minX)
+        let padY = Double(0.4 - one.minY)
+        check(abs(padX * 1.5 - padY) < 1e-9 && abs(padY - 0.15 * 0.45) < 1e-9, "裁脸：上下左右放宽的像素一样多 \(one)")
+        let corner = ContactSheetJob.faceRegion([[0, 0, 0.2, 0.3], [0.8, 0.7, 1, 1]], aspect: 1.5)
+        check(corner == CGRect(x: 0, y: 0, width: 1, height: 1), "几张脸取并集，夹在画面里")
+        check(ContactSheetJob.faceRegion([], aspect: 1.5) == nil && ContactSheetJob.faceRegion([[0.5, 0.5, 0.4, 0.6], [1]], aspect: 1) == nil,
+              "没有脸、框坏了：不裁")
+        // `--mcp` 一侧：字节不对回 internal；一张都没选中时没有图、不算错
+        let broken = MCPLiveTools.sheetResult(["jpeg_b64": "QUJD", "bytes": 3, "rows": [[1, "A", "pick"]]], session: "0123456789abcdef", inline: true)
+        check(broken.isError, "联系表的字节不是 JPEG → 报错")
+        let none = MCPLiveTools.sheetResult(["rows": [[Any]](), "total": 0], session: "0123456789abcdef", inline: true)
+        check(!none.isError && none.content.count == 1, "一张都没选中：只有文字、没有图")
     }
 
     private static func argChecks(_ check: Check) {
@@ -26,8 +74,8 @@ extension MCPSelfTest {
             check(required == Set(spec.required), "\(tool)：必填 \(spec.required) 和 schema \(required.sorted()) 不一样")
         }
         check(Set(MCPArgs.specs.keys) == Set(MCPLiveTools.routes.keys), "MCPArgs 管的正好是要 app 的工具")
-        check(MCPLiveTools.wired == Set(MCPLiveTools.routes.values.map(\.method)) && MCPLiveTools.wired.count == 24,
-              "接上的桥方法是 §10.4 的 12 个 + 方案栏的 2 个 + 导出 + 设计版式的 2 个 + 导入客户选择 + 相册整本的 6 个：\(MCPLiveTools.wired.sorted())")
+        check(MCPLiveTools.wired == Set(MCPLiveTools.routes.values.map(\.method)) && MCPLiveTools.wired.count == 25,
+              "接上的桥方法是 §10.4 的 12 个 + 方案栏的 2 个 + 导出 + 设计版式的 2 个 + 导入客户选择 + 相册整本的 6 个 + 联系表：\(MCPLiveTools.wired.sorted())")
         check(Set(MCPLiveTools.readKinds.keys) == Set(MCPLiveTools.routes.filter { $0.value.method == "cull.read" }.keys),
               "cull.read 的四个工具都有 kind")
         let k = "0123456789abcdef"
@@ -78,6 +126,19 @@ extension MCPSelfTest {
             ("cull_preview_photos", ["session": k, "ids": ["a"], "crop": "eyes"], false),
             ("cull_preview_photos", ["session": k, "ids": ["a"], "deadline_seconds": 4], false),
             ("cull_preview_photos", ["session": k, "ids": ["a"], "deadline_seconds": 601], false),
+            // 联系表：ids 和「按条件 + 翻页」二选一；一页 4–30 张
+            ("cull_contact_sheet", ["session": k], true),
+            ("cull_contact_sheet", ["session": k, "ids": ["a", "b"], "crop": "face", "inline": false, "deadline_seconds": 30], true),
+            ("cull_contact_sheet", ["session": k, "verdict": ["usable"], "scene": 3, "sort": "id", "per_page": 30, "cursor": "x"], true),
+            ("cull_contact_sheet", ["session": k, "ids": (0..<31).map { "p\($0)" }], false),
+            ("cull_contact_sheet", ["session": k, "ids": []], false),
+            ("cull_contact_sheet", ["session": k, "ids": ["a"], "verdict": ["pick"]], false),
+            ("cull_contact_sheet", ["session": k, "ids": ["a"], "cursor": "x"], false),
+            ("cull_contact_sheet", ["session": k, "ids": ["a"], "per_page": 10], false),
+            ("cull_contact_sheet", ["session": k, "per_page": 3], false),
+            ("cull_contact_sheet", ["session": k, "per_page": 31], false),
+            ("cull_contact_sheet", ["session": k, "limit": 10], false),
+            ("cull_contact_sheet", ["session": k, "max_edge": 1568], false),
             ("collage_get_state", [:], true),
             ("collage_get_state", ["max_edge": 1024, "include_preview": false], true),
             ("collage_get_state", ["max_edge": 1025], false),
@@ -105,6 +166,11 @@ extension MCPSelfTest {
         let p = MCPCursor.Payload(offset: 35, kind: "photos", session: "0123456789abcdef", filter: "abcdefabcdef", state: "0f0f0f0f0f0f")
         let c = MCPCursor.encode(p)
         check(MCPCursor.parse(c) == p, "cursor 编了再解回来一样")
+        // 列照片的 cursor 另记「看到哪一张」（BatchItem.order）；最长的（各字段都到头）也不超过参数上限 512
+        var seen = p
+        seen.after = 4_999
+        check(MCPCursor.parse(MCPCursor.encode(seen)) == seen && MCPCursor.parse(c)?.after == nil, "cursor 里看到哪一张解得回来，没有就是 nil")
+        check(MCPCursor.encode(seen).utf8.count <= 512, "带看到哪一张的 cursor ≤ 512")
         check(!c.contains("+") && !c.contains("/") && !c.contains("=") && c.utf8.count <= 512, "cursor 是 base64url、不带 =、≤ 512：\(c)")
         check(MCPCursor.parse("garbage!") == nil && MCPCursor.parse("") == nil && MCPCursor.parse(String(c.dropLast(3))) == nil,
               "坏的 cursor 解不出来")
@@ -136,6 +202,7 @@ extension MCPSelfTest {
         check(MCPOutput.safeID("../x") == "_x" && MCPOutput.safeID("a/b") == "a_b" && MCPOutput.safeID("...") == "photo",
               "id 里的 / 换成 _，开头的 . 去掉")
         check(MCPOutput.isServerName(MCPOutput.collageName(sha: sha)), "拼图预览的文件名认得出")
+        check(MCPOutput.isServerName(MCPOutput.previewName(sha: sha, id: "contact-sheet", edge: 1568, face: true)), "联系表的文件名认得出（清理时删得掉）")
         for user in ["my-notes.jpg", "IMG_0001.jpg", "0123456789abcdef.jpg", "0123456789ABCDEF-x-768-full.jpg",
                      "0123456789abcdef-x-768-full.jpeg", "0123456789abcdef-x-768-full.jpg.bak", ".xuanpian-mcp",
                      "0123456789abcdef-collage.png", "0123456789abcdef-a/b-768-full.jpg"] {

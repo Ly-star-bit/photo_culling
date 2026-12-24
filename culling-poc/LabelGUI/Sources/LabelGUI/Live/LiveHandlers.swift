@@ -25,6 +25,11 @@ enum LiveHandlers {
             guard let live, let model else { return quitting }
             return await cullPreview(req, live: live, model: model)
         }
+        // 联系表（LiveContactSheet.swift）：几十张拼成一张图，和 cull.preview 同一条路
+        live.register("cull.contact_sheet", kind: .read) { [weak live, weak model] req in
+            guard let live, let model else { return quitting }
+            return await contactSheet(req, live: live, model: model)
+        }
         live.register("collage.state", kind: .read) { [weak live, weak model] req in
             guard let live, let model else { return quitting }
             return await collageState(req, live: live, model: model)

@@ -111,7 +111,8 @@ enum MCPInProcessTools {
         if include.contains("templates") {
             out["categories"] = categories
             let names = Set(templates.map(\.name))
-            out["templates"] = templateRows.filter { names.contains($0["name"] as? String ?? "") }
+            out["template_columns"] = templateColumns
+            out["templates"] = templateRows.filter { names.contains($0["name"] as? String ?? "") }.map(compactTemplate)
         }
         if include.contains("kits") {
             out["kits"] = CollageKitID.allCases.map { k -> [String: Any] in ["id": k.rawValue, "name": k.name, "summary": k.summary] }
@@ -161,6 +162,19 @@ enum MCPInProcessTools {
         row["scatter"] = t.scatter != nil || t.freeform
         row["contact_sheet"] = t.contactSheet != nil
         return row
+    }
+
+    /// 列给 AI 的一行：按 templateColumns 的顺序，字段名只写一次（以前每个模板都带一遍字段名，全列出来约 5,000 token）。
+    /// photo_cells 写成 [横, 竖, 方]；最后一列 extra 只有是 true 的那几个才写，一个都没有就不带。
+    static let templateColumns = ["name", "category", "photo_slots", "photo_cells", "extra"]
+
+    static func compactTemplate(_ row: [String: Any]) -> [Any] {
+        var cells: Any = NSNull()
+        if let c = row["photo_cells"] as? [String: Int] { cells = ["landscape", "portrait", "square"].map { c[$0] ?? 0 } }
+        var out: [Any] = [row["name"] ?? NSNull(), row["category"] ?? NSNull(), row["photo_slots"] ?? NSNull(), cells]
+        let extra = ["fit_aspects", "scatter", "contact_sheet"].filter { row[$0] as? Bool == true }
+        if !extra.isEmpty { out.append(extra) }
+        return out
     }
 
     /// 照片格排出来是横的、竖的还是方的（长宽差不到一成算方的）：按模板自带的画布（没有就是默认的小红书 3:4）和自带的

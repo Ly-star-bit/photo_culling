@@ -875,7 +875,7 @@ final class LiveServer: @unchecked Sendable {
     }
 
     /// hello 里的 capabilities（§10.4）：注册了的方法，去掉 test.*（不是给 MCP 的）和测试宿主假装没有的那一个。
-    /// ping 是协议本身的，不列。v1 是 12 个：3 个读（cull.read、cull.preview、collage.state）和 9 个写。
+    /// ping 是协议本身的，不列。v1 是 12 个：3 个读（cull.read、cull.preview、collage.state）和 9 个写；后来加的见 LiveHandlers.register / registerWrites。
     func capabilities() -> [String] {
         withState { mainMethods.keys.filter { !$0.hasPrefix("test.") && $0 != dropCapability }.sorted() }
     }

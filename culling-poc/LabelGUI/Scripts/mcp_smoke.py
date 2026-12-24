@@ -319,9 +319,11 @@ TOOLS_ALL = ["app_status", "cull_list_sessions", "collage_list_templates", "cull
             "collage_export", "collage_set_layout", "collage_auto_layout", "cull_import_client_picks",
             # 相册整本（相册 A + B 第 2 波 · M）：接在最后，不动旧编号
             "collage_pages", "collage_move_photos", "collage_replace_photo", "collage_preflight", "collage_print_spec",
-            "collage_cover"]
-# 只读的：前 9 个 + 导出前检查（第 28 个）
-READ_ONLY = set(TOOLS_ALL[:9]) | {"collage_preflight"}
+            "collage_cover",
+            # 联系表
+            "cull_contact_sheet"]
+# 只读的：前 9 个 + 导出前检查（第 28 个）+ 联系表（第 31 个）
+READ_ONLY = set(TOOLS_ALL[:9]) | {"collage_preflight", "cull_contact_sheet"}
 ALWAYS = TOOLS_ALL[:3]
 APP_TOOLS = TOOLS_ALL[3:]
 # 描述里出现的 app_* / cull_* / collage_* 名字里，这些是错误码不是工具。
@@ -686,7 +688,7 @@ s.request("tl", "tools/list")
 tl = s.reply("tl")
 tools = (tl or {}).get("result", {}).get("tools", [])
 names = [t.get("name") for t in tools]
-check(names == TOOLS_ALL, f"tools/list 恰好 30 个、顺序同 §10.1（再接方案栏的 2 个、导出、设计版式的 2 个、导入客户选择和相册整本的 6 个）：{names}")
+check(names == TOOLS_ALL, f"tools/list 恰好 31 个、顺序同 §10.1（再接方案栏的 2 个、导出、设计版式的 2 个、导入客户选择、相册整本的 6 个和联系表）：{names}")
 TL_LIVE = tools
 
 
@@ -787,7 +789,7 @@ def check_tool_list(tools, instructions, expect, label):
 check_tool_list(TL_LIVE, INSTRUCTIONS, TOOLS_ALL, "LIVE")
 by_name = {t["name"]: t for t in TL_LIVE}
 ro = {n for n, t in by_name.items() if t["annotations"]["readOnlyHint"]}
-check(ro == READ_ONLY, f"只读的是第 1–9 个和第 28 个（collage_preflight）：{sorted(ro)}")
+check(ro == READ_ONLY, f"只读的是第 1–9 个、第 28 个（collage_preflight）和第 31 个（cull_contact_sheet）：{sorted(ro)}")
 check([n for n, t in by_name.items() if t["annotations"]["destructiveHint"]] == ["app_open_session"], "只有 app_open_session 是 destructive")
 # README 的放行清单跟着工具走（用户照抄那段 JSON：加了工具忘了加就红）：除 app_open_session 以外全在、不重复。
 # 工具表的标题和行只打一行提醒（表的排版改了不该让 MCP 冒烟红）
@@ -1176,9 +1178,25 @@ def source_canvas_aliases():
     return re.findall(r'case "([^"]+)": return', body[:body.index("default:")])
 
 
+def unpack_templates(lt):
+    """templates 是数组行（按 template_columns），还原成字典；格式不对的原样留着，让后面判失败。"""
+    if (lt or {}).get("template_columns") != ["name", "category", "photo_slots", "photo_cells", "extra"]:
+        return lt
+    rows = []
+    for r_ in lt.get("templates", []):
+        if not isinstance(r_, list) or len(r_) not in (4, 5):
+            rows.append(r_)
+            continue
+        extra = r_[4] if len(r_) == 5 else []
+        cells = None if r_[3] is None else dict(zip(("landscape", "portrait", "square"), r_[3]))
+        rows.append(dict(name=r_[0], category=r_[1], photo_slots=r_[2], photo_cells=cells,
+                         **{k: k in extra for k in ("fit_aspects", "scatter", "contact_sheet")}))
+    return dict(lt, templates=rows)
+
+
 def check_templates(s, lt, text):
     """collage_list_templates：数目和描述、源码对得上；enum；字段；category / include；参数不对（S2，§3.1）。"""
-    lt = lt or {}
+    lt = unpack_templates(lt or {})
     field = lambda x, k: x.get(k) if isinstance(x, dict) else None   # 旧格式（字符串列表）要判失败，不能把脚本弄崩
     tpls = [t for t in lt.get("templates", []) if isinstance(t, dict)]
     cats = [c for c in lt.get("categories", []) if isinstance(c, dict)]
@@ -1229,10 +1247,11 @@ def check_templates(s, lt, text):
           "include=[layout_grammar]：语法、字体、字重、取景、形状、位置都有，形状和 collage_set_style 的 enum、画布和 canvases 对得上")
     res, f1, _ = s.tool("tc1", "collage_list_templates", {"category": "时尚刊", "include": ["templates"]})
     n1 = by_cat.get("时尚刊", 0)
-    check(f1 is not None and set(f1) == {"categories", "templates"} and n1 > 0 and len(f1["templates"]) == n1
+    f1 = unpack_templates(f1)
+    check(f1 is not None and set(f1) == {"categories", "template_columns", "templates"} and n1 > 0 and len(f1["templates"]) == n1
           and all(t["category"] == "时尚刊" for t in f1["templates"]), f"category=时尚刊：{n1} 个，只有 categories + templates")
     res, f2, _ = s.tool("tc2", "collage_list_templates", {"category": "杂志"})
-    rows2 = [t for t in (f2 or {}).get("templates", []) if isinstance(t, dict)]
+    rows2 = [t for t in (unpack_templates(f2) or {}).get("templates", []) if isinstance(t, dict)]
     got2 = [t.get("name") for t in rows2]
     want2 = [t["name"] for t in tpls if "杂志" in t["category"] or "杂志" in t["name"]]
     check(got2 == want2 and {"日系杂志", "留白杂志"} <= {t.get("category") for t in rows2},
@@ -1250,7 +1269,7 @@ def check_templates(s, lt, text):
     hint = ((b or {}).get("error") or {}).get("hint", "")
     check(bool(cats) and all(c.get("name", "") in hint for c in cats), "找不到这个分类：hint 里列出全部分类")
     r = run_cli(["--mcp-call", "collage_list_templates", "{}"], FIXTURE, LABELGUI_MCP_TEXT_MAX="5000")
-    cut = call_body(r) or {}
+    cut = unpack_templates(call_body(r) or {})
     txt = json.loads(r.stdout.decode().splitlines()[0])["content"][0]["text"] if cut else ""
     check(len(txt) <= 5000 and cut.get("truncated") is True and 0 < len(cut.get("templates", [])) < len(tpls)
           and [t["name"] for t in cut["templates"]] == [t["name"] for t in tpls[:len(cut["templates"])]],
@@ -1293,7 +1312,7 @@ if not PROTOCOL_ONLY:
           "参数不对 → invalid_argument（limit:0、limit:true、app_status 带参数）")
     res, lt, lt_text = s.tool("a6", "collage_list_templates")
     check_templates(s, lt, lt_text)
-    # 27 个要 app 的工具：带合理参数、也带空参数，一律 app_not_running + hint（§10.2）
+    # 28 个要 app 的工具：带合理参数、也带空参数，一律 app_not_running + hint（§10.2）
     sample = {"session": KEY, "ids": ["DSCF7208"], "kind": "scene", "verdict": "pick", "template": "时尚刊",
               "kit": "fashionIssue", "target": "collage"}
     wrong = []

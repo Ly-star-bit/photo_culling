@@ -897,8 +897,23 @@ enum SessionMoveSelfTest {
         let faceFailed = ((face["failed"] as? [[String: Any]])?.first?["reason"] as? String) ?? ""
         let faceOK = faceImage?["source"] as? String == "preview" || faceFailed.contains("受保护位置")
         check(faceOK, "crop=face：在预览上裁（或者说受保护位置不读原图）", "\(face)")
+        // 联系表走同一个判断：预览文件没有的那张是灰块、不去读原图
+        try? fm.removeItem(at: previews.appendingPathComponent("IMG_0003.jpg"))
+        func sheet(_ items: [BatchItem], protected: Bool, seconds: Double) -> ContactSheetJob.Output {
+            ContactSheetJob(items: items, face: true, protected: protected, budget: 600 * 1024, originalSeconds: seconds, gone: LiveFlag()).run()
+        }
+        let guarded = sheet(items, protected: protected, seconds: 12)
+        check(guarded.image != nil && guarded.failed == ["IMG_0003"], "联系表：受保护位置里预览没有的那张是灰块，其余照常", "\(guarded.failed)")
         check(LiveImages.originalOpens.snapshot.count == opensBefore, "一次都没去打开原图（originalOpens 没多记）",
               "\(LiveImages.originalOpens.snapshot.recent.suffix(2))")
+        // 不受保护、预览没有：从原图补；解原图的时间用完了（RAW 很慢）就不再读，说清楚是哪几张
+        let normal = sheet(items, protected: false, seconds: 12)
+        let codes = normal.warnings.compactMap { $0["code"] as? String }
+        check(normal.failed.isEmpty && codes == ["preview_file_missing"], "联系表：不受保护的从原图补上", "\(normal.failed) \(codes)")
+        let slow = sheet(items, protected: false, seconds: 0)
+        let slowText = slow.warnings.filter { $0["code"] as? String == "original_skipped" }.compactMap { $0["message"] as? String }.joined()
+        check(slow.image != nil && slow.failed == ["IMG_0003"] && slowText.contains("IMG_0003"), "联系表：解原图的时间用完，剩下的不读、点名说",
+              "\(slow.failed) \(slow.warnings)")
     }
 
     private static func liveBridgeDoesNotFollow(_ root: URL, batch: BatchStore) {

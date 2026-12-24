@@ -285,6 +285,16 @@ extension MCPSelfTest {
             for (k, v) in cells { shapes[k, default: 0] += v }
         }
         check(bad.isEmpty, "每个网格模板的 photo_cells 加起来等于 photo_slots \(bad.prefix(3))")
+        // 列给 AI 的压缩行：和完整的那张表一一对得上，字段一个不丢
+        for row in rows {
+            let packed = MCPInProcessTools.compactTemplate(row)
+            let cells = (row["photo_cells"] as? [String: Int]).map { c in ["landscape", "portrait", "square"].map { c[$0] ?? -1 } }
+            let extra = packed.count > 4 ? packed[4] as? [String] ?? ["?"] : []
+            let flags = ["fit_aspects", "scatter", "contact_sheet"].allSatisfy { (row[$0] as? Bool == true) == extra.contains($0) }
+            let same = packed[0] as? String == row["name"] as? String && packed[1] as? String == row["category"] as? String
+                && packed[2] as? Int == row["photo_slots"] as? Int && packed[3] as? [Int] == cells
+            check(same && flags && packed.count == (extra.isEmpty ? 4 : 5), "模板压缩行 · \(row["name"] ?? "?")：\(packed)")
+        }
         check((shapes["landscape"] ?? 0) > 0 && (shapes["portrait"] ?? 0) > 0 && (shapes["square"] ?? 0) > 0,
               "横、竖、方的格子都有（\(shapes)）")
         let names = MCPInProcessTools.canvasAliases.map { CollageCLI.canvas($0).name }
