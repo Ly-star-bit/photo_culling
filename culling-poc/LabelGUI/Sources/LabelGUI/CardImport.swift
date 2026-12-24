@@ -115,6 +115,8 @@ enum CardImporter {
         var newCount = 0
         var newBytes: Int64 = 0
         var skippedImported = 0
+        /// 以前导过、这次跳过的里面，已经不在原来位置的（个）。同 Plan.importedGone。
+        var importedGone = 0
         var skippedInDest = 0
         var renamed = 0
         var renamedExample: String?
@@ -147,6 +149,9 @@ enum CardImporter {
         let cardFiles: Int
         /// 以前导入过、这次不导的（张）。
         let skippedImported: Int
+        /// 以前导过、这次跳过的照片里，已经不在原来位置的（挪走、改名、删了，那块盘没插上；张。视频的在 videos 里）：
+        /// 卡上这一份可能是唯一一份，不能说「可以格式化了」。
+        let importedGone: Int
         /// 以前导入到了哪些文件夹（给提示用），和最常见的那个还在不在。
         let previousFolders: [String]
         let previousFolderGone: Bool
@@ -192,6 +197,12 @@ enum CardImporter {
         var shotCount: Int { Set(copies.map(\.shot)).count }
         var rawCount: Int { copies.filter { CardImporter.rawLikeExtensions.contains($0.target.pathExtension.lowercased()) }.count }
         var enoughSpace: Bool { primaryEnoughSpace && backupEnoughSpace }
+        /// 有照片这一半的事（导、记进账本、补备份）。没有的话直接在后台导视频，不用停下分析。
+        var hasPhotoWork: Bool {
+            !copies.isEmpty || !alreadyThere.isEmpty || backup?.fromPrimary.contains { !$0.isVideo } == true
+        }
+        /// 有视频要导，或者（勾了重导）视频要补备份。
+        var hasVideoWork: Bool { videos.included && videos.newCount > 0 }
         /// 有事可做：有新照片、新视频要导，或者（勾了重导时）只是要补备份。
         var hasWork: Bool { hasNew || (backup?.fileCount ?? 0) > 0 }
         /// 勾了「以前导入过的也再导一遍」、开着备份，以前导到的那个文件夹还在、却不是这次的目标（换了一天，或者上次是
@@ -365,6 +376,9 @@ enum CardImporter {
             var at: Date
         }
         private(set) var entries: [String: Entry] = [:]
+        /// 这一份里新记的（还没并进盘上那份的）。
+        private var fresh: [String: Entry] = [:]
+        private static let fileLock = NSLock()
         /// 「原文件名|大小」索引：新卡（一张都没导过）不用读卡算指纹。
         private var prefixes: Set<String> = []
         /// 最多记这么多（约 15 张满卡），超了一次扔掉最早的到 90%（不是每记一条就排一次序 ——
@@ -393,7 +407,19 @@ enum CardImporter {
             return ledger
         }
 
-        func save(to url: URL) throws {
+        /// 存盘：和盘上现在那份合起来再写 —— 后台导视频的时候可能又在导另一张卡的照片，各写各的整份会把对方刚记的盖掉。
+        mutating func merge(into url: URL) throws {
+            Self.fileLock.lock()
+            defer { Self.fileLock.unlock() }
+            var onDisk = Ledger.load(from: url)
+            if onDisk.entries.isEmpty { onDisk = self }
+            for (key, entry) in fresh { onDisk.record(key, dest: entry.dest, at: entry.at) }
+            try onDisk.save(to: url)
+            onDisk.fresh = [:]
+            self = onDisk
+        }
+
+        private func save(to url: URL) throws {
             let encoder = JSONEncoder()
             encoder.dateEncodingStrategy = .iso8601
             encoder.outputFormatting = [.sortedKeys]
@@ -405,6 +431,7 @@ enum CardImporter {
 
         mutating func record(_ key: String, dest: String, at date: Date = Date()) {
             entries[key] = Entry(dest: dest, at: date)
+            fresh[key] = entries[key]
             prefixes.insert(Self.prefix(of: key))
             if entries.count > Self.cap {
                 let keep = max(1, Self.cap * 9 / 10)
@@ -506,11 +533,14 @@ enum CardImporter {
         let created: Date?
     }
 
+    /// 出哪一半的计划。界面上照片和视频分两次导（照片导完就能打开、分析，视频在后台接着导），各自开始时重做自己那一半。
+    enum Part { case all, photos, videos }
+
     /// `progress`：要整份比对目标里的同名文件时说一声（重导进同一个文件夹时可能要读很久）。
     /// `backup`：第二份备份写到哪（Target 的 destination / mustExist；没开备份 = nil）。
     /// `includeVideos`：视频也导（不给默认值：漏传一处，重做的计划就和确认框上看到的不一样）。
     static func plan(source: URL, destination: URL, mustExist: URL? = nil, backup: Target? = nil,
-                     ledger: Ledger, includeImported: Bool, includeVideos: Bool,
+                     ledger: Ledger, includeImported: Bool, includeVideos: Bool, part: Part = .all,
                      cancel: AnalysisEngine.CancelFlag? = nil,
                      progress: ((String) -> Void)? = nil) throws -> Plan {
         let fm = FileManager.default
@@ -682,11 +712,12 @@ enum CardImporter {
         }
 
         // 同一文件夹里同名的算一张（RAW+JPG）—— 和 listPhotos 配对规则一样，区分大小写。
-        let groups = Dictionary(grouping: files) { $0.url.deletingPathExtension().path }
+        let groups = Dictionary(grouping: part == .videos ? [] : files) { $0.url.deletingPathExtension().path }
         var planned: Set<String> = []          // 这次已经分出去的名字（小写）
         var copies: [Copy] = []
         var alreadyThere: [(key: String, path: String)] = []
         var skippedImported = 0, skippedInDest = 0, renamedShots = 0
+        var importedGone = 0
         var renamedWithPair = 0, unconfirmedHalves = 0, pairedShots = 0
         var renamedExample: String?
         var backupAfter: Set<String> = []
@@ -780,6 +811,12 @@ enum CardImporter {
             return e.identical
         }
 
+        /// 以前导进来的那一份还在账本记的位置、大小也对（只看大小：几千张整份比要很久）。
+        func stillThere(_ entry: Ledger.Entry?, size: Int64) -> Bool {
+            var info = stat()
+            guard let entry, stat(entry.dest, &info) == 0 else { return false }
+            return info.st_size == size
+        }
         for groupKey in groups.keys.sorted() {
             if cancel?.isSet == true { throw ImportError.cancelled }
             let members = groups[groupKey]!.sorted { $0.name < $1.name }
@@ -803,6 +840,9 @@ enum CardImporter {
                 }
                 if !includeImported {
                     skippedImported += 1
+                    if !zip(ledgerKeys, members).allSatisfy({ key, m in stillThere(key.flatMap(ledger.entry(for:)), size: m.size) }) {
+                        importedGone += 1
+                    }
                     continue
                 }
             }
@@ -915,9 +955,10 @@ enum CardImporter {
             }
             return index
         }
-        if includeVideos, !videoFiles.isEmpty { videoPlan.folderIssue = videoFolderProblem(videoFolder) }
-        let videoIndex = includeVideos ? fileIndex(videoFolder) : [:]
-        let backupVideoIndex = includeVideos ? backupVideoFolder.map(fileIndex) : nil
+        let planVideos = includeVideos && part != .photos
+        if planVideos, !videoFiles.isEmpty { videoPlan.folderIssue = videoFolderProblem(videoFolder) }
+        let videoIndex = planVideos ? fileIndex(videoFolder) : [:]
+        let backupVideoIndex = planVideos ? backupVideoFolder.map(fileIndex) : nil
         var plannedVideos: Set<String> = []
         /// 「视频」里叫 原名 或 原名_N 的：这个视频可能早就用其中一个名字导进来了。
         func sameNameVideos(_ stem: String, _ ext: String) -> [(key: String, value: URL)] {
@@ -938,12 +979,13 @@ enum CardImporter {
                 previousFolders[folder.path, default: 0] += 1
                 if !includeImported {
                     videoPlan.skippedImported += 1
+                    if !stillThere(entry, size: v.size) { videoPlan.importedGone += 1 }
                     continue
                 }
             }
             videoPlan.newCount += 1
             videoPlan.newBytes += v.size
-            guard includeVideos else { continue }
+            guard planVideos else { continue }
 
             let stem = v.url.deletingPathExtension().lastPathComponent
             /// 备份里这个名字：true = 已经是这个视频；false = 空着；nil = 是别的文件。
@@ -1018,7 +1060,7 @@ enum CardImporter {
                     mustExist: mustExist,
                     copies: copies, alreadyThere: alreadyThere,
                     cardShots: groups.count, cardFiles: files.count,
-                    skippedImported: skippedImported,
+                    skippedImported: skippedImported, importedGone: importedGone,
                     previousFolders: folders,
                     previousFolderGone: previousMissing && previousOffline == nil,
                     previousVolumeOffline: previousOffline,
@@ -1214,7 +1256,7 @@ enum CardImporter {
             // 最多 20 秒存一次账本：中途崩了，下次也知道哪些已经导过。按文件数存的话，账本几万条
             // （几 MB）时一次导入要反复写几百 MB。丢几条也无妨：导进同一个文件夹时整份比对照样认得出。
             if Date().timeIntervalSince(lastLedgerSave) >= 20 {
-                try? ledger.save(to: ledgerURL)
+                try? ledger.merge(into: ledgerURL)
                 lastLedgerSave = Date()
             }
             meter.addFile()
@@ -1391,7 +1433,7 @@ enum CardImporter {
         // 一次 F_FULLFSYNC 把盘的写缓存刷下去 —— 用户看到「导入完成」可能马上就去格式化存储卡。
         let fd = open(plan.destination.path, O_RDONLY)
         if fd >= 0 { _ = fcntl(fd, F_FULLFSYNC); close(fd) }
-        try? ledger.save(to: ledgerURL)
+        try? ledger.merge(into: ledgerURL)
         outcome.copiedShots = copiedShots.count
         var renamed: [String: String] = [:]     // 张 → 新主名
         for copy in plan.copies where copiedShots.contains(copy.shot) {
@@ -1825,112 +1867,12 @@ extension CardImporter.Outcome {
     }
 }
 
-// MARK: - BatchStore：导入和分析共用进度条 / 取消按钮
+// MARK: - BatchStore：导完以后打开、提醒（导入本身在 CardImportJobs.swift）
 
 extension BatchStore {
-    /// 导入一张卡。确认框里的计划只当「导哪张卡、导到哪、要不要重导」：开始时按卡和目标文件夹现在的
-    /// 样子重新做一遍计划 —— 确认框可能开了很久，同一个文件夹也可能刚导过另一张卡（审查发现：拿旧计划
-    /// 逐个文件处理冲突，会把两台相机同号的 RAW 和 JPG 拼成一张）。
-    /// 导完不直接切场次：记在 `finishedImport`，BatchView 闲着就打开（正在挑片 / 审片就留横幅）。
-    func importFromCard(_ plan: CardImporter.Plan, analyzeAfter: Bool) {
-        guard !isRunning else {
-            lastError = "正在处理中，先点“取消”再导入"
-            return
-        }
-        isRunning = true
-        importing = true
-        importingSource = plan.source
-        lastError = nil
-        progressFraction = nil
-        progressText = "核对存储卡「\(plan.sourceName)」…"
-        let flag = freshCancelFlag()
-        let ledgerURL = dataDir.appendingPathComponent(CardImporter.ledgerFileName)
-        let started = Date()
-        let card = plan.sourceName
-        // 进度回调是 Task 排进主线程的，可能比收尾那一下晚到 —— 收尾之后的一律不算。
-        let live = ImportLiveBox()
-        // 导卡期间不让 Mac 闲置睡眠（优化分析 NR1）：一张婚礼卡连第二份备份要导十几分钟，人一走开就停在半路。
-        // 一张卡一个：排着队的下一张卡导的时候是 CardImportCenter 再调一次这里，自己拿自己的。
-        let sleepGuard = longTasks.begin(.cardImport)
-
-        Task.detached { [weak self] in
-            defer { sleepGuard.end() }  // 所有出口（读卡失败、取消、导完、出错）都放掉
-            let fresh: CardImporter.Plan
-            do {
-                var made = try CardImporter.plan(source: plan.source, destination: plan.destination,
-                                                 mustExist: plan.mustExist,
-                                                 backup: plan.backup.map {
-                                                     CardImporter.Target(destination: $0.destination, mustExist: $0.mustExist,
-                                                                         appending: false, issue: nil)
-                                                 },
-                                                 ledger: CardImporter.Ledger.load(from: ledgerURL),
-                                                 includeImported: plan.includeImported,
-                                                 includeVideos: plan.videos.included, cancel: flag)
-                // 卷身份按确认那一刻的比（排队时盘被拔、原路径上留下空文件夹的话，现在重算出来的就是系统盘）。
-                made.mustExistVolume = plan.mustExistVolume
-                made.backup?.mustExistVolume = plan.backup?.mustExistVolume
-                fresh = made
-            } catch {
-                await MainActor.run { [weak self] in
-                    live.on = false
-                    guard let self else { return }
-                    self.isRunning = false
-                    self.importing = false
-                    self.importingSource = nil
-                    if flag.isSet {
-                        self.progressText = "已取消导入，存储卡上的照片没动"
-                    } else {
-                        self.progressText = ""
-                        self.addImportNotice("存储卡「\(card)」读不了（\(CardImporter.describe(error))），没导 —— 先别格式化存储卡")
-                    }
-                    // 这张没导成，前面排队导完的那批还等着打开、分析（审查发现：以前会就此没人管）。
-                    self.importCompletions += 1
-                }
-                return
-            }
-            // 有备份时字节连备份一起算（进度条走到头 = 两份都写完）。
-            let total = max(fresh.totalBytes + (fresh.backup?.totalBytes ?? 0), 1)
-            let fileCount = fresh.fileCount
-            let outcome = CardImporter.execute(fresh, ledgerURL: ledgerURL, cancel: flag) { files, bytes in
-                Task { @MainActor [weak self] in
-                    guard let self, live.on else { return }
-                    let elapsed = Date().timeIntervalSince(started)
-                    var text = "导入中 \(files)/\(fileCount) 个文件 · \(BatchStore.sizeText(bytes))/\(BatchStore.sizeText(total))"
-                    if elapsed > 5, bytes > 0 {
-                        let remaining = elapsed / Double(bytes) * Double(total - bytes)
-                        text += " · 还要约 \(CardImporter.Outcome.durationText(max(1, remaining)))"
-                    }
-                    self.progressText = text
-                    self.progressFraction = Double(bytes) / Double(total)
-                }
-            }
-            await MainActor.run { [weak self] in
-                live.on = false
-                guard let self else { return }
-                self.isRunning = false
-                self.importing = false
-                self.importingSource = nil
-                self.progressFraction = nil
-                self.progressText = outcome.summary
-                if let notice = outcome.notice(card: card) { self.addImportNotice(notice) }
-                // 有照片才打开、分析（只导了视频的，打开是个没有照片的场次）。照片都导完、停在视频上的也打开。
-                let hasPhotos = outcome.copiedShots > 0 || !fresh.alreadyThere.isEmpty
-                if !outcome.cancelled, outcome.aborted == nil || outcome.photosDone, hasPhotos {
-                    self.recordFinishedImport(CardImporter.FinishedImport(folder: fresh.destination, analyze: analyzeAfter,
-                                                                          shots: outcome.copiedShots))
-                } else if !outcome.cancelled, !hasPhotos, outcome.copiedVideos > 0 {
-                    let folder = fresh.destination.appendingPathComponent(CardImporter.videoSubfolder)
-                    self.addImportNotice("存储卡「\(card)」：\(outcome.copiedVideos) 个视频导到了 " +
-                                         "\(CardImporter.displayPath(folder))（这次没有新照片，不用打开、分析）")
-                }
-                self.importCompletions += 1
-            }
-        }
-    }
-
     /// 记下导完的一批。同一个文件夹（连着导了几张卡）就合起来：张数相加，有一张要分析就分析。
     /// 不同文件夹（比如跨了午夜）：横幅换成新的这批，旧的那批写进提醒，不能没人管。
-    private func recordFinishedImport(_ new: CardImporter.FinishedImport) {
+    func recordFinishedImport(_ new: CardImporter.FinishedImport) {
         guard let earlier = finishedImport else {
             finishedImport = new
             return
@@ -1997,11 +1939,6 @@ extension BatchStore {
         }
         importNotice = lines.joined(separator: "\n")
     }
-}
-
-/// 只在主线程上读写。
-private final class ImportLiveBox: @unchecked Sendable {
-    var on = true
 }
 
 // MARK: - 无头测试
@@ -2128,7 +2065,10 @@ enum CardImportCLI {
                 for (i, arg) in args.enumerated() where arg == "--preload-notice" && i + 1 < args.count {
                     store.addImportNotice(args[i + 1])
                 }
-                store.importFromCard(plan, analyzeAfter: !args.contains("--no-analyze"))
+                // --eject：勾了「导完推出存储卡」。无头不碰真的盘，只打出「会推出哪张」。
+                store.cardEjector = { print("推出：\($0.path)"); return nil }
+                var openedEarly = false
+                store.importFromCard(plan, analyzeAfter: !args.contains("--no-analyze"), ejectAfter: args.contains("--eject"))
                 let deadline = Date().addingTimeInterval(900)
                 // 像 BatchView 那样：每导完一张的那一刻看要不要打开。
                 let watch = store.$importCompletions.dropFirst().sink { _ in
@@ -2136,11 +2076,15 @@ enum CardImportCLI {
                 }
                 while Date() < deadline {
                     RunLoop.main.run(until: Date().addingTimeInterval(0.05))
-                    if !store.importing && !store.isRunning && store.finishedImport == nil { break }
+                    if store.videoLane.isExporting, store.photoDir?.path != nil, store.photoDir?.path != before { openedEarly = true }
+                    if !store.importing && !store.isRunning && store.finishedImport == nil && !store.videoLane.isExporting
+                        && !store.cardsDone.contains(where: { $0.eject == .working }) { break }
                 }
                 withExtendedLifetime(watch) {}
                 print("导入前打开的：\(before)")
                 print("现在打开的：\(store.photoDir?.path ?? "-") · \(store.items.count) 张 · \(store.progressText)")
+                if openedEarly { print("视频还在后台导的时候，照片已经打开了") }
+                for done in store.cardsDone { print("导完：\(done.text) · 推出 \(done.eject)") }
                 if let notice = store.importNotice { print("导入提醒：\(notice)") }
                 if let error = store.lastError { print("lastError：\(error)") }
             }

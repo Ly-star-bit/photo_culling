@@ -5,7 +5,7 @@
 不需要真照片（导入不解码，文件内容用随机字节）；工作目录不给就用临时目录，跑完删掉。
 数据安全相关（只读存储卡、绝不覆盖、复制后校验、取消不留半截），改 CardImport.swift 先跑它。
 """
-import hashlib, json, os, random, re, shutil, subprocess, sys, tempfile, time
+import csv, hashlib, json, os, random, re, shutil, subprocess, sys, tempfile, time
 
 BIN = sys.argv[1]
 WORK = sys.argv[2] if len(sys.argv) > 2 else tempfile.mkdtemp(prefix="card-import-")
@@ -1227,6 +1227,109 @@ r = run_card(mkcard("card_v15", {"DCIM/100CANON/IMG_0001.JPG": rand(9000), "Priv
                                  "Cinema/电影.mov": rand(900), "Contents/Video课/一.mp4": rand(900),
                                  "CRM/客户.mp4": rand(900)}), os.path.join(WORK, "data_v15"), d)
 check(vids(d) == [] and "卡上还有 4 个视频导不了" in r.stdout, f"没搬（{vids(d)}），说了有 4 个没导")
+
+def done_line(r):
+    """「导完：……」那条横幅（没出问题才有）。"""
+    return next((x for x in r.stdout.splitlines() if x.startswith("导完：")), "")
+
+
+def manifests(data):
+    """导入清单：[(文件名, 行…)]，按时间。"""
+    folder = os.path.join(data, "导入清单")
+    out = []
+    for name in sorted(os.listdir(folder)) if os.path.isdir(folder) else []:
+        with open(os.path.join(folder, name), encoding="utf-8-sig", newline="") as f:
+            out.append((name, list(csv.DictReader(f))))
+    return out
+
+
+SAFE, EJECT = "可以格式化了", "推出：/"
+big = {"DCIM/100_PANA/P1000001.JPG": rand(9000), "DCIM/100_PANA/P1000002.JPG": rand(9000)}
+big.update({f"DCIM/100_PANA/A000000{i}.MOV": rand(1 << 20) * 250 for i in range(3)})
+
+print("W1. 照片导完就打开、视频在后台接着导；都核对过才说可以格式化、才推出卡；两份清单对得上")
+wcard = mkcard("card_w1", big)
+d, data_w1 = os.path.join(WORK, "dest_w1"), os.path.join(WORK, "data_w1")
+r = run_card(wcard, data_w1, d, "--via-store", "--no-analyze", "--eject")
+check("视频还在后台导的时候，照片已经打开了" in r.stdout, "没等视频导完就打开了")
+check(vids(d) == [f"A000000{i}.MOV" for i in range(3)] and all(vsha(d, n) == data_sha(big["DCIM/100_PANA/" + n]) for n in vids(d)), "视频逐字节一致")
+check("2 张、3 个视频导进来了" in done_line(r) and SAFE in done_line(r) and EJECT in r.stdout and "导入提醒" not in r.stdout, done_line(r))
+got = manifests(data_w1)
+rows = [row for _, m in got for row in m]
+check(sorted(len(m) for _, m in got) == [2, 3], f"照片、视频各一份清单（{[n for n, _ in got]}）")
+check(all(sha(row["导到了哪"]) == row["SHA-256"] and os.path.getsize(row["导到了哪"]) == int(row["字节"]) for row in rows)
+      and {row["SHA-256"] for row in rows} == {data_sha(v) for v in big.values()}, "清单里的 SHA-256、大小和盘上、卡上的都一样")
+r = run_card(wcard, data_w1, d)
+check("要导入：没有" in r.stdout and len(ledger_dests(data_w1)) == 5, "照片、视频都记进了同一本账：再插一次没有要导的")
+
+print("W2. 没出问题、但不能说可以格式化的：以前导过的不在了、关着视频、有录音 —— 照实说，也不推出卡")
+os.remove(os.path.join(d, "视频", "A0000001.MOV"))
+os.remove(os.path.join(d, "P1000001.JPG"))
+open(os.path.join(wcard, "DCIM/100_PANA/P1000003.JPG"), "wb").write(rand(9000))
+r = run_card(wcard, data_w1, d, "--via-store", "--no-analyze", "--eject")
+line = done_line(r)
+check("1 张照片、1 个视频以前导过、已经不在原来的位置了" in line and SAFE not in line and EJECT not in r.stdout, line)
+small = {"DCIM/100_PANA/P1000001.JPG": rand(9000), "DCIM/100_PANA/A0000001.MOV": rand(9000)}
+c = mkcard("card_w2b", small)
+r = run_card(c, os.path.join(WORK, "data_w2b"), os.path.join(WORK, "dest_w2b"), "--no-videos", "--via-store", "--no-analyze", "--eject")
+line = done_line(r)
+check("1 个视频没导" in line and SAFE not in line and EJECT not in r.stdout, line)
+c = mkcard("card_w2c", {**small, "DCIM/100_PANA/P1000001.WAV": rand(900)})
+r = run_card(c, os.path.join(WORK, "data_w2c"), os.path.join(WORK, "dest_w2c"), "--via-store", "--no-analyze", "--eject")
+line = done_line(r)
+check("其他文件没导入" in line and SAFE not in line and EJECT not in r.stdout, line)
+
+print("W3. 出了问题的：不说导完、不推出卡，只提醒先别格式化；照片没导全、视频好好的，也不说可以格式化")
+c = mkcard("card_w3", {**small, "新相机/CLIP/0001.MP4": rand(9000)})
+r = run_card(c, os.path.join(WORK, "data_w3"), os.path.join(WORK, "dest_w3"), "--via-store", "--no-analyze", "--eject")
+notice = [x for x in r.stdout.splitlines() if x.startswith("导入提醒：") or "先别格式化" in x]
+check(done_line(r) == "" and EJECT not in r.stdout and len(notice) == 1 and "先别格式化" in notice[0], f"导不了的视频只提醒一遍（{notice}）")
+if not ROOT_USER:
+    c = mkcard("card_w3b", {**small, "DCIM/100_PANA/P1000002.JPG": rand(9000)})
+    os.chmod(os.path.join(c, "DCIM/100_PANA/P1000002.JPG"), 0)
+    r = run_card(c, os.path.join(WORK, "data_w3b"), os.path.join(WORK, "dest_w3b"), "--via-store", "--no-analyze", "--eject")
+    line = done_line(r)
+    check("照片那边有没导全的" in line and "1 个视频" in line and SAFE not in line and EJECT not in r.stdout
+          and "先别格式化" in r.stdout, line)
+    os.chmod(os.path.join(c, "DCIM/100_PANA/P1000002.JPG"), 0o644)
+
+print("W4. 重读校验真的从盘上读：写完、校验之前，文件一页都不在内存里")
+c = mkcard("card_w4", {"DCIM/100_PANA/P1000001.JPG": rand(3_000_001), "DCIM/100_PANA/A0000001.MOV": rand(1 << 20) * 30})
+r = run_card_env(c, os.path.join(WORK, "data_w4"), os.path.join(WORK, "dest_w4"), {"LABELGUI_TEST_CACHE_PROBE": "1"})
+m = re.search(r"校验之前还留在内存里：(\d+)/(\d+) 页（(\d+) 个文件）", r.stdout)
+check(m is not None and m.group(1) == "0" and int(m.group(2)) > 0 and m.group(3) == "2", m.group(0) if m else "没打印")
+
+print("W5. 读卡和校验交叠着跑，随便在哪取消：没有半截、账本里的都在盘上而且对；再插一次补齐（主目标、备份都是）")
+many = {f"DCIM/100_PANA/P10000{i:02d}.JPG": rand(400_000 + i * 7919) for i in range(24)}
+many.update({f"DCIM/100_PANA/A00000{i:02d}.MOV": rand(6_000_000) for i in range(4)})
+by_sha = {data_sha(v) for v in many.values()}
+mcard = mkcard("card_w5", many)
+for with_backup in (False, True):
+    whole = sum(map(len, many.values())) * (2 if with_backup else 1)
+    for k in range(5):
+        tag = f"w5_{int(with_backup)}{k}"
+        d, data = os.path.join(WORK, "dest_" + tag), os.path.join(WORK, "data_" + tag)
+        broot = os.path.join(WORK, "backup_" + tag)
+        extra = []
+        if with_backup:
+            os.makedirs(broot)
+            extra = ["--backup", broot]
+        spot = rng.randrange(1, whole)
+        env = dict(os.environ, LABELGUI_DATA_DIR=data)
+        go = lambda *a: subprocess.run([BIN, "--ingest", mcard, "--dest", d, *extra, *a], env=env, capture_output=True, text=True, timeout=300)
+        first = go("--cancel-at-bytes", str(spot))
+        homes = [d] + ([os.path.join(broot, os.path.basename(d))] if with_backup else [])
+        places = [p for h in homes for p in (h, os.path.join(h, "视频"))]
+        whole_files = all(sha(os.path.join(p, n)) in by_sha for p in places for n in listing(p) if n != "视频" and not n.startswith("."))
+        no_parts = not any(n.startswith(".") for p in places for n in listing(p))
+        ledger_ok = all(os.path.exists(x) and sha(x) in by_sha for x in ledger_dests(data))
+        copied = len([n for n in listing(d) if n != "视频"]) + len(vids(d))
+        recorded = len(ledger_dests(data))
+        again = go()
+        full = all(sorted(sha(os.path.join(p, n)) for p in (h, os.path.join(h, "视频")) for n in listing(p) if n != "视频") == sorted(by_sha) for h in homes)
+        check("已取消导入" in first.stdout and whole_files and no_parts and ledger_ok and recorded <= copied
+              and (with_backup or recorded == copied) and again.returncode == 0 and full,
+              f"{'带备份 · ' if with_backup else ''}{spot * 100 // whole}% 处取消：到了 {copied} 个、记账 {recorded} 个，再插一次齐了")
 
 print("F. 存储卡从头到尾没被动过")
 check(tree(CARD) == card_before, "卡上每个文件的大小 / 修改时间 / SHA-256 都和开始时一样")

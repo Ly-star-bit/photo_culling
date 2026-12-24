@@ -33,7 +33,11 @@ extension CardImporter {
         /// 视频也导入（放进「视频」子文件夹）。没记过 = 导。
         var importVideos: Bool?
 
+        /// 导完、都核对过、没出问题就推出存储卡。没记过 = 不推。
+        var ejectAfter: Bool?
+
         var videosOn: Bool { importVideos != false }
+        var ejectOn: Bool { ejectAfter == true }
         var backupOn: Bool { backupEnabled == true && backup != nil }
 
         static let fileName = "card_import_settings.json"

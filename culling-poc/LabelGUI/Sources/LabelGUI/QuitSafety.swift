@@ -62,7 +62,7 @@ enum SubprocessGroup {
 /// 选片确认表、写 XMP、移废片几秒就完，不拿（退出确认框照旧按「还有任务在跑」说）。
 enum LongTaskKind: String, Sendable, CaseIterable {
     case analysis, vlm, appeal
-    case cardImport, jpegExport, highlights, copyOriginals, highISO
+    case cardImport, videoImport, jpegExport, highlights, copyOriginals, highISO
 
     var label: String {
         switch self {
@@ -70,6 +70,7 @@ enum LongTaskKind: String, Sendable, CaseIterable {
         case .vlm: return "精审幸存照片"
         case .appeal: return "复审废片"
         case .cardImport: return "从存储卡导入"
+        case .videoImport: return "从存储卡导视频"
         case .jpegExport: return "导出 JPG"
         case .highlights: return "导出精华"
         case .copyOriginals: return "复制原片"

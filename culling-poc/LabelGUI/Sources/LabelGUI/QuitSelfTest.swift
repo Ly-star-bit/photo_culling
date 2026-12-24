@@ -600,7 +600,7 @@ final class QuitSelfTestHarness {
         let jobs: [QuitGuard.Job] = [.analysis, .vlm, .appeal, .cardImport(queued: 1), .other]
             + QuitGuard.exportKinds.map { QuitGuard.Job.task($0) }
         // 水印页 / 拼图页在不在导出（NR5）：批量页闲着就按它们问，批量页也在跑就按批量页的问、确认框里补一句一起停下。
-        let pageSets: [[QuitGuard.ExportPage]] = [[], [.watermark], [.collage], [.watermark, .collage]]
+        let pageSets: [[QuitGuard.ExportPage]] = [[], [.watermark], [.collage], [.watermark, .collage], [.cardVideos], [.collage, .cardVideos]]
         var wrong: [String] = []
         for headless in [false, true] {
             for reason in [QuitGuard.Reason.user, .system] {
@@ -686,6 +686,14 @@ final class QuitSelfTestHarness {
         check(mixed?.title == analysis?.title && mixed?.secondary == "继续分析"
               && (mixed?.message.contains("拼图页正在导出，也一起停下") ?? false),
               "分析在跑、拼图页也在导出：照分析问，补一句拼图页也一起停下")
+        let clips = QuitGuard.prompt(for: .askStop(.pageExport([.cardVideos])))
+        check(clips?.title == "存储卡的视频还在导入，现在退出会中断" && clips?.secondary == "继续导入"
+              && (clips?.message.contains("不留半截") ?? false) && (clips?.message.contains("先别格式化") ?? false),
+              "只有存储卡的视频在后台导：「继续导入」、不留半截、先别格式化（\(clips?.title ?? "nil")）")
+        let clipsToo = QuitGuard.prompt(for: .askStop(.analysis, also: [.collage, .cardVideos]))
+        check(clipsToo?.secondary == "继续分析"
+              && (clipsToo?.message.contains("拼图页正在导出，存储卡的视频还在导入，也一起停下") ?? false)
+              && (clipsToo?.message.contains("先别格式化") ?? false), "分析在跑、视频也在后台导：补一句也一起停下、先别格式化")
         let unsaved = QuitGuard.prompt(for: .askUnsaved("「婚礼」的判决没存上（盘满了）"))
         check(unsaved?.primaryQuits == false && unsaved?.quitIsDestructive == true && unsaved?.primary == "不退出"
               && (unsaved?.message.contains("「婚礼」的判决没存上（盘满了）") ?? false),
@@ -1094,9 +1102,9 @@ final class QuitSelfTestHarness {
         let noPages = AppDelegate.exporters()
         AppDelegate.model = model
         let pages = AppDelegate.exporters()
-        check(noPages.isEmpty && pages.count == 2 && pages.first === model.watermark && pages.last === collage
-              && pages.map(\.quitExportPage) == [.watermark, .collage] && !pages.contains(where: \.isExporting),
-              "AppDelegate 退出前看 AppModel 里的水印页、拼图页在不在导出（没设 model 时不看；这时都没在导）")
+        check(noPages.isEmpty && pages.count == 3 && pages[0] === model.watermark && pages[1] === collage
+              && pages[2] === model.batch.videoLane && pages.map(\.quitExportPage) == [.watermark, .collage, .cardVideos] && !pages.contains(where: \.isExporting),
+              "AppDelegate 退出前看 AppModel 里的水印页、拼图页、后台导视频在不在导（没设 model 时不看；这时都没在导）")
         func quit(_ reason: QuitGuard.Reason = .user, answer: Bool = false) -> (reply: NSApplication.TerminateReply, asked: [QuitGuard.Decision]) {
             let rec = Recorder()
             rec.answer = { _ in answer }

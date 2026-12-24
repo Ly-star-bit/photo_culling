@@ -232,6 +232,10 @@ extension AppModel {
     var batchTabTitle: String {
         let job = QuitGuard.runningJob(isRunning: batch.isRunning, analyzing: batch.analyzing, importing: batch.importing,
                                        queuedCards: batch.queuedCardImports, longTasks: batch.runningLongTasks)
+        // 顶栏闲着、视频还在后台导：页签上说它。
+        if job == nil, let percent = batch.videoPercent {
+            return Self.batchTabTitle(job: .task(.videoImport), fraction: Double(percent) / 100, ended: nil)
+        }
         return Self.batchTabTitle(job: job, fraction: batch.progressFraction, ended: batchTaskEnd)
     }
 }

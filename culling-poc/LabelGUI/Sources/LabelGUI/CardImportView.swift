@@ -38,6 +38,7 @@ final class CardImportCenter: ObservableObject {
     struct Pending {
         let plan: CardImporter.Plan
         let analyzeAfter: Bool
+        var ejectAfter = false
     }
 
     @Published var offer: Offer?
@@ -151,7 +152,7 @@ final class CardImportCenter: ObservableObject {
         if offer?.volume == volume || queue.contains(volume) { return }
         // 已经点了导入（排着队 / 正在导）的卡：启动时那次慢慢读卡的结果晚到了，别再问一遍（审查发现）。
         if pending.contains(where: { $0.plan.source.path == volume.root.path })
-            || store?.importingSource?.path == volume.root.path { return }
+            || store?.importingSource?.path == volume.root.path || store?.videoLane.holds(volume.root) == true { return }
         if offer == nil {
             present(volume, plan: plan)
         } else {
@@ -275,6 +276,12 @@ final class CardImportCenter: ObservableObject {
         replan(includeImported: offer?.includeImported ?? false)
     }
 
+    /// 「导完推出存储卡」：记住。不影响计划，不用重读。
+    func setEjectAfter(_ on: Bool) {
+        settings.ejectAfter = on
+        settings.save(to: appDataDir)
+    }
+
     /// 「视频也导入」开关：记住，重新出计划（空间、个数都跟着变）。
     func setImportVideos(_ on: Bool) {
         settings.importVideos = on
@@ -339,7 +346,7 @@ final class CardImportCenter: ObservableObject {
     func confirm(analyzeAfter: Bool) {
         guard let plan = offer?.plan, store != nil else { return }
         offer = nil
-        pending.append(Pending(plan: plan, analyzeAfter: analyzeAfter))
+        pending.append(Pending(plan: plan, analyzeAfter: analyzeAfter, ejectAfter: settings.ejectOn))
         pump()
         showNext()
     }
@@ -348,6 +355,11 @@ final class CardImportCenter: ObservableObject {
     /// 再分析 —— 确认框上写的是「停下分析并导入」）；在导别的卡、或者做别的事（导出、VLM）→ 等它做完。
     /// 以前只有一个等待位：分析停下来的那一会儿又确认了一张卡，前一张就悄悄没了（审查发现）。
     private func pump() {
+        // 只有视频要导的：直接交给后台那条线，不等、也不停下正在跑的分析。
+        while let store, let next = pending.first, !next.plan.hasPhotoWork, next.plan.hasVideoWork {
+            pending.removeFirst()
+            store.importFromCard(next.plan, analyzeAfter: next.analyzeAfter, ejectAfter: next.ejectAfter)
+        }
         guard let store, let next = pending.first else {
             idleWatch = nil
             return
@@ -365,7 +377,7 @@ final class CardImportCenter: ObservableObject {
             return
         }
         pending.removeFirst()
-        store.importFromCard(next.plan, analyzeAfter: next.analyzeAfter)
+        store.importFromCard(next.plan, analyzeAfter: next.analyzeAfter, ejectAfter: next.ejectAfter)
         // 后面还有排队的：这张导完 isRunning 落回 false 时接着来。
         if !pending.isEmpty { pump() }
     }
@@ -377,6 +389,7 @@ final class CardImportCenter: ObservableObject {
 
     private func unmounted(_ url: URL) {
         queue.removeAll { $0.root.path == url.path }
+        store?.cardUnmounted(url)
         launchScans[url.path]?.set()
         // 排着队还没开始导的卡被拔了：不导了，说一声（不然轮到它时报「卡不见了」，用户不知道是哪张）。
         let dropped = pending.filter { $0.plan.source.path == url.path }
@@ -644,11 +657,13 @@ struct CardImportSheet: View {
     }
 
     /// 前面有卡在导、或者有卡排着队：这张排在后面。
-    private var queuesBehind: Bool { store.importing || !center.pending.isEmpty }
+    private var queuesBehind: Bool { !videosOnly && (store.importing || !center.pending.isEmpty) }
     /// 在分析（而且没有排队的卡）：可以「停下分析并导入」。
-    private var stopsAnalysis: Bool { store.isRunning && store.analyzing && center.pending.isEmpty }
+    private var stopsAnalysis: Bool { store.isRunning && store.analyzing && center.pending.isEmpty && !videosOnly }
+    /// 只有视频要导：走后台，不用等、不用停下分析。
+    private var videosOnly: Bool { center.offer?.plan.map { !$0.hasPhotoWork && $0.hasVideoWork } ?? false }
     /// 在做别的事（导出、VLM）：等它做完，或者自己点「停下当前任务」。
-    private var blockedByOtherTask: Bool { store.isRunning && !queuesBehind && !store.analyzing }
+    private var blockedByOtherTask: Bool { store.isRunning && !queuesBehind && !store.analyzing && !videosOnly }
 
     private var busyText: String {
         let what = store.progressText.isEmpty ? "处理中" : store.progressText
@@ -812,7 +827,7 @@ struct CardImportSheet: View {
                 Toggle(videoToggleText(plan), isOn: Binding(
                     get: { plan.videos.included },
                     set: { center.setImportVideos($0) }))
-                    .help("放进导入位置里的「视频」子文件夹。照片先导完再导视频，同样校验、绝不覆盖；开着备份也备份一份。记住这个选择，以后插卡照它来")
+                    .help("放进导入位置里的「视频」子文件夹。照片先导完、先打开，视频在后台接着导，同样校验、绝不覆盖；开着备份也备份一份。记住这个选择，以后插卡照它来")
             }
             // 第二份备份（Photo Mechanic 的 Secondary、Lightroom 的「Make a Second Copy To」）。
             if plan.hasNew || plan.backup != nil {
@@ -820,6 +835,12 @@ struct CardImportSheet: View {
                     get: { center.settings.backupOn && !offer.skipBackup },
                     set: { center.setBackupEnabled($0) }))
                     .help("主目标那份校验过以后再写一份到备份盘：同样校验、绝不覆盖。备份盘出问题不影响主目标，导完照实说")
+            }
+            if plan.hasWork {
+                Toggle("导完推出存储卡", isOn: Binding(
+                    get: { center.settings.ejectOn },
+                    set: { center.setEjectAfter($0) }))
+                    .help("照片和视频全部导完、从盘上重读核对过、一点问题都没有才推出；有没导进来的就留着。记住这个选择")
             }
             if hasImported(plan) || offer.includeImported {
                 Toggle("以前导入过的也再导一遍", isOn: Binding(
@@ -835,7 +856,7 @@ struct CardImportSheet: View {
     private func footer(_ offer: CardImportCenter.Offer) -> some View {
         let canImport = offer.plan.map { ($0.hasWork) && $0.enoughSpace } ?? false
         // 前面有卡在导 / 排着队：排在后面。在分析：「停下分析并导入」。别的任务（导出、VLM）：等它，或自己停。
-        if canImport && (store.isRunning || !center.pending.isEmpty) {
+        if canImport && !videosOnly && (store.isRunning || !center.pending.isEmpty) {
             HStack(spacing: 8) {
                 Image(systemName: "hourglass").foregroundStyle(AppPalette.warning)
                 Text(busyText)
@@ -1010,8 +1031,17 @@ enum CardImportSnapshot {
 /// 两张假卡走 CardImportCenter 的确认 / 排队 / 停下分析（界面上点不到，只能这样验）：
 /// 1. A 导完、正在分析时确认 B →「停下分析并导入」：B 导完、再分析一次；
 /// 2. A 还在导时又确认 B → B 排在后面：A 导完先不分析，B 导完只分析一次。
+/// 3–5. 后面那张读不了 / 没有新照片 / 不要分析；6–10. 视频在后台导：照片优先、只有视频的卡不停分析、拔卡、退出、同时又导照片。
 /// 每一拍都像 BatchView 闲着时那样，有导完的就打开。
 enum CardImportQueueSelftest {
+    /// 假的「推出存储卡」记下推了哪几张（在后台线程上叫的）。
+    private final class EjectLog: @unchecked Sendable {
+        private let lock = NSLock()
+        private var list: [String] = []
+        var names: [String] { lock.withLock { list } }
+        func add(_ name: String) { lock.withLock { list.append(name) } }
+    }
+
     @MainActor
     static func run(flagIndex: Int) -> Never {
         let args = CommandLine.arguments
@@ -1069,10 +1099,144 @@ enum CardImportQueueSelftest {
             return n
         }
         let expected = photoCount(cardA) + photoCount(cardB)
-        let allDone = { center.pending.isEmpty && !store.isRunning && !store.importing && store.finishedImport == nil }
+        let lane = store.videoLane
+        let allDone = {
+            center.pending.isEmpty && !store.isRunning && !store.importing && store.finishedImport == nil && !lane.isExporting
+        }
         /// 打开的是不是这个文件夹（/tmp 和 /private/tmp 是同一个，解析软链接再比）。
         func opened(_ dir: URL) -> Bool {
             store.photoDir?.resolvingSymlinksInPath().path == dir.resolvingSymlinksInPath().path
+        }
+
+        // 视频在后台导的那条线（CardImportJobs.swift）。视频是稀疏文件：造得快，拷的时候照样一字节一字节读写校验。
+        func clips(_ name: String, photosFrom: URL?, megabytes: [UInt64]) -> URL {
+            let card = root.appendingPathComponent(name), fm = FileManager.default
+            let folder = card.appendingPathComponent("DCIM/100_PANA")
+            do {
+                if let photosFrom { try fm.copyItem(at: photosFrom, to: card) }
+                try fm.createDirectory(at: folder, withIntermediateDirectories: true)
+                for (i, size) in megabytes.enumerated() {
+                    let url = folder.appendingPathComponent("\(name)_\(i).MP4")
+                    try Data("\(name) \(i)".utf8).write(to: url)
+                    let handle = try FileHandle(forWritingTo: url)
+                    try handle.truncate(atOffset: size << 20)
+                    try handle.close()
+                }
+            } catch {
+                print("造不出假卡 \(name)：\(error)")
+                exit(1)
+            }
+            return card
+        }
+        func videoNames(_ dir: URL) -> [String] {
+            ((try? FileManager.default.contentsOfDirectory(atPath: dir.appendingPathComponent(CardImporter.videoSubfolder).path)) ?? []).sorted()
+        }
+        func videoCases() {
+            print("情形 6：带视频的卡在导，又确认 B —— 照片都导完才轮到视频；都核对过才推出卡")
+            let ejected = EjectLog()
+            store.cardEjector = { url in ejected.add(url.lastPathComponent); return nil }
+            center.settings.ejectAfter = true
+            store.cardsDone = []
+            store.importNotice = nil
+            let dir = root.appendingPathComponent("video")
+            let cardV = clips("cardV", photosFrom: cardA, megabytes: [60, 60, 60])
+            let before = analysisStarts
+            var photosWhenVideosBegan: Int?, ejectedWhenVideosBegan = 0
+            let began = lane.$current.sink { now in
+                guard now != nil, photosWhenVideosBegan == nil else { return }
+                photosWhenVideosBegan = fileCount(dir)
+                ejectedWhenVideosBegan = ejected.names.filter { $0 == "cardV" }.count
+            }
+            offer(cardV, into: dir)
+            center.confirm(analyzeAfter: true)
+            offer(cardB, into: dir)
+            center.confirm(analyzeAfter: true)
+            expect(spin(until: { allDone() && !store.cardsDone.contains { $0.eject == .working } }), "都跑完了")
+            began.cancel()
+            expect((photosWhenVideosBegan ?? 0) >= expected, "视频开始导的时候，两张卡的照片都到了（\(photosWhenVideosBegan ?? -1)/\(expected)）")
+            expect(videoNames(dir) == ["cardV_0.MP4", "cardV_1.MP4", "cardV_2.MP4"], "视频都导进来了（\(videoNames(dir))）")
+            expect(analysisStarts - before == 1 && opened(dir), "打开了、分析了一次（\(analysisStarts - before) 次）")
+            expect(store.cardsDone.count == 2 && store.cardsDone.allSatisfy { $0.safe && $0.eject == .done && $0.text.hasSuffix("可以格式化了") },
+                   "两张卡各说一句可以格式化了（\(store.cardsDone.map(\.text))）")
+            expect(ejected.names.count == 2 && Set(ejected.names) == [cardB.lastPathComponent, "cardV"] && ejectedWhenVideosBegan == 0,
+                   "两张都推出了一次，cardV 是视频也导完才推的（\(ejected.names)）")
+            // 防睡眠在任务的 defer 里放，比收尾那一下晚一拍：等它。
+            expect(spin(until: { store.longTasks.active.isEmpty }) && store.videoPercent == nil, "页签上的百分比收了、防睡眠放了")
+
+            print("情形 7：正在分析时确认只有视频的卡 —— 不停下分析、不占顶栏")
+            center.settings.ejectAfter = false
+            store.cardsDone = []
+            let cardW = clips("cardW", photosFrom: nil, megabytes: [20])
+            let dirW = root.appendingPathComponent("videoOnly")
+            store.isRunning = true      // 假装顶栏正忙（真分析一眨眼就完）
+            offer(cardW, into: dirW)
+            center.confirm(analyzeAfter: true)
+            expect(center.pending.isEmpty && lane.isExporting && !store.importing, "没排队，直接在后台导")
+            expect(spin(until: { !lane.isExporting }) && store.isRunning && !store.cancelRequested, "导完了，顶栏那件事一直在跑、没被叫停")
+            store.isRunning = false
+            expect(videoNames(dirW) == ["cardW_0.MP4"] && opened(dir), "视频导进来了，没切走打开的文件夹")
+            expect(store.cardsDone.first?.text.contains("1 个视频导到了") == true && store.cardsDone.first?.eject == CardImporter.CardDone.Eject.none,
+                   "说了导到哪；没勾推出就不推（\(store.cardsDone.first?.text ?? "-")）")
+            store.cardEjector = { _ in "正忙" }
+            if let id = store.cardsDone.first?.id { store.ejectCard(id) }
+            expect(spin(until: { store.cardsDone.first?.eject == .failed("正忙") }), "推不出来说原因")
+            store.cardEjector = { _ in nil }
+            if let id = store.cardsDone.first?.id { store.ejectCard(id) }
+            expect(spin(until: { store.cardsDone.first?.eject == .done }), "再点一次推出去了")
+
+            print("情形 8：视频导到一半卡被拔了，再插一次补齐")
+            store.cardsDone = []
+            store.importNotice = nil
+            let cardX = clips("cardX", photosFrom: nil, megabytes: [40, 400, 400])
+            let dirX = root.appendingPathComponent("pulled")
+            offer(cardX, into: dirX)
+            center.confirm(analyzeAfter: true)
+            expect(lane.holds(cardX), "正在导的卡不会再弹一次框")
+            expect(spin(until: { videoNames(dirX).contains("cardX_0.MP4") }), "头一个视频导完了")
+            store.cardUnmounted(cardX)
+            expect(!lane.holds(cardX), "拔了以后同一个位置再插上一张，照样要问")
+            expect(spin(until: { !lane.isExporting }), "停下了")
+            let afterPull = videoNames(dirX)
+            expect(afterPull.first == "cardX_0.MP4" && afterPull.count < 3 && !afterPull.contains { $0.hasPrefix(".") }, "没留半截（\(afterPull)）")
+            expect(store.cardsDone.isEmpty && (store.importNotice ?? "").contains("被拔掉了") && (store.importNotice ?? "").contains("先别格式化"),
+                   "提醒先别格式化（\(store.importNotice ?? "-")）")
+            offer(cardX, into: dirX, includeImported: false)
+            center.confirm(analyzeAfter: true)
+            expect(spin(until: { !lane.isExporting }) && videoNames(dirX) == ["cardX_0.MP4", "cardX_1.MP4", "cardX_2.MP4"], "再插一次补齐（\(videoNames(dirX))）")
+            expect(store.cardsDone.count == 1 && store.cardsDone[0].safe, "这回可以格式化了")
+
+            print("情形 10：后台在导视频，又插一张卡导照片 —— 照片不用等，两边都记进同一本账")
+            let dirU = root.appendingPathComponent("both")
+            let cardU = clips("cardU", photosFrom: nil, megabytes: [10, 10, 10, 10, 600, 10, 10])
+            offer(cardU, into: dirU)
+            center.confirm(analyzeAfter: true)
+            expect(spin(until: { videoNames(dirU).contains("cardU_1.MP4") }), "视频导着")
+            try? Data("新照片".utf8).write(to: cardC.appendingPathComponent("DCIM/100_NEW_1.JPG"))
+            offer(cardC, into: dirU)
+            center.confirm(analyzeAfter: false)
+            expect(store.importing, "照片马上开始导，没排在视频后面")
+            expect(spin(until: allDone), "两边都导完")
+            let ledger = CardImporter.Ledger.load(from: ledgerURL)
+            for (card, count) in [(cardU, 7), (cardC, 0)] {
+                let again = try? CardImporter.plan(source: card, destination: root.appendingPathComponent("elsewhere"), ledger: ledger,
+                                                   includeImported: false, includeVideos: true)
+                expect(again?.hasNew == false && (again?.videos.skippedImported ?? -1) == count,
+                       "\(card.lastPathComponent) 的都记在账上（还剩 \(again?.fileCount ?? -1) 个没导）")
+            }
+
+            print("情形 9：退出时后台在导一张、排着一张：都停下、都提醒")
+            store.importNotice = nil
+            let dirY = root.appendingPathComponent("quit")
+            let cardY = clips("cardY", photosFrom: nil, megabytes: [400, 400]), cardZ = clips("cardZ", photosFrom: nil, megabytes: [10])
+            offer(cardY, into: dirY)
+            center.confirm(analyzeAfter: true)
+            offer(cardZ, into: dirY)
+            center.confirm(analyzeAfter: true)
+            expect(lane.waiting.count == 1, "一次只导一张")
+            RunLoop.main.run(until: Date().addingTimeInterval(0.1))
+            lane.cancelExport()
+            expect(spin(until: { !lane.isExporting }) && !videoNames(dirY).contains { $0.hasPrefix(".") || $0.hasPrefix("cardZ") }, "停下了、没留半截（\(videoNames(dirY))）")
+            expect((store.importNotice ?? "").contains("cardY") && (store.importNotice ?? "").contains("cardZ"), "两张都提醒了（\(store.importNotice ?? "-")）")
         }
 
         print("情形 1：A 导完正在分析，确认 B（停下分析并导入）")
@@ -1143,6 +1307,7 @@ enum CardImportQueueSelftest {
             center.confirm(analyzeAfter: false)
         })
         if let notice = store.importNotice { print("  导入提醒：\(notice)") }
+        videoCases()
         withExtendedLifetime(watch) {}
         withExtendedLifetime(openWatch) {}
         print(ok ? "排队自检通过" : "排队自检失败")

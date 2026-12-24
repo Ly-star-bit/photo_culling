@@ -29,15 +29,24 @@ enum QuitGuard {
     /// 批量页以外自己有导出进度的页：顶栏那一个进度条、isRunning 都管不到它们（QuitExportTarget）。
     enum ExportPage: String, Equatable, CaseIterable {
         case watermark, collage
+        /// 后台导视频（VideoImportLane）：不是一页，可和它们一样不归顶栏那一个进度条管。
+        case cardVideos
 
         var label: String {
             switch self {
             case .watermark: return "水印页"
             case .collage: return "拼图页"
+            case .cardVideos: return "存储卡的视频"
             }
         }
 
-        static func labels(_ pages: [ExportPage]) -> String { pages.map(\.label).joined(separator: "、") }
+        /// 「水印页、拼图页正在导出」「存储卡的视频还在导入」
+        static func busyText(_ pages: [ExportPage]) -> String {
+            let exports = pages.filter { $0 != .cardVideos }.map(\.label)
+            var parts: [String] = exports.isEmpty ? [] : [exports.joined(separator: "、") + "正在导出"]
+            if pages.contains(.cardVideos) { parts.append(ExportPage.cardVideos.label + "还在导入") }
+            return parts.joined(separator: "，")
+        }
     }
 
     /// 导出 / 复制这几种长任务（runningJob 按这个先后认；分析、VLM、复审、导卡另有自己的那一支）。
@@ -96,7 +105,7 @@ enum QuitGuard {
             return "先停下（已经复制、校验过的原片留着，正在复制的那一个不留半截），再退出；下次再复制，目标里一模一样的会跳过。"
         case .highISO:
             return "先停下（已经复制好的 RAW 留着，正在复制的那一个不留半截），再退出；下次再点，复制好的会跳过。"
-        case .analysis, .vlm, .appeal, .cardImport:
+        case .analysis, .vlm, .appeal, .cardImport, .videoImport:
             return "先停下（已经写好的文件留着），再退出。"
         }
     }
@@ -144,10 +153,14 @@ enum QuitGuard {
             let base = stopPrompt(job)
             guard !also.isEmpty else { return base }
             // 批量页在跑、水印页 / 拼图页也在导出：一起停下，补一句。
-            let more = "\n\n\(ExportPage.labels(also))正在导出，也一起停下（已经写出的文件留着）。"
+            let more = "\n\n\(ExportPage.busyText(also))，也一起停下（已经写出的文件留着）。" + cardVideosNote(also)
             return Prompt(title: base.title, message: base.message + more, primary: base.primary,
                           secondary: base.secondary, primaryQuits: base.primaryQuits, quitIsDestructive: base.quitIsDestructive)
         }
+    }
+
+    private static func cardVideosNote(_ pages: [ExportPage]) -> String {
+        pages.contains(.cardVideos) ? "正在拷的那个视频不留半截；没导完之前先别格式化存储卡，下次插卡会接着导。" : ""
     }
 
     /// 「停下并退出 / 继续」那种确认框的字（只看批量页这一样，或者只有水印页、拼图页在导出）。
@@ -176,9 +189,9 @@ enum QuitGuard {
                           message: stop + taskStopNote(kind),
                           primary: "停下并退出", secondary: "继续\(kind.label)", primaryQuits: true, quitIsDestructive: false)
         case .pageExport(let pages):
-            return Prompt(title: "\(ExportPage.labels(pages))正在导出，现在退出会中断",
-                          message: stop + "先停下（已经写出的文件留着），再退出。",
-                          primary: "停下并退出", secondary: "继续导出", primaryQuits: true, quitIsDestructive: false)
+            return Prompt(title: "\(ExportPage.busyText(pages))，现在退出会中断",
+                          message: stop + "先停下（已经写出的文件留着），再退出。" + cardVideosNote(pages),
+                          primary: "停下并退出", secondary: pages == [.cardVideos] ? "继续导入" : "继续导出", primaryQuits: true, quitIsDestructive: false)
         case .other:
             return Prompt(title: "还有任务在跑，现在退出会中断",
                           message: stop + "先停下（已经写好的文件留着），再退出。",
@@ -384,7 +397,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// 批量页以外退出前要看在不在导出的页：水印页、拼图页（NR5）。
     static func exporters() -> [QuitExportTarget] {
         guard let model else { return [] }
-        return [model.watermark, model.collage]
+        return [model.watermark, model.collage, model.batch.videoLane]
     }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {

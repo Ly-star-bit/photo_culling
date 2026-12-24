@@ -376,6 +376,8 @@ struct BatchView: View {
 
     @ViewBuilder
     private var importBanner: some View {
+        CardVideoBanner(lane: store.videoLane)
+        CardDoneBanner(store: store)
         if let done = store.finishedImport {
             HStack(spacing: 10) {
                 Image(systemName: "sdcard.fill").foregroundStyle(AppPalette.pick)
@@ -659,12 +661,25 @@ struct BatchView: View {
         }
     }
 
+    /// 在访达里选中最近那份导入清单（没导过卡就说一声）。
+    private func revealImportManifests() {
+        let folder = ImportManifest.folder(in: store.dataDir)
+        let names = ((try? FileManager.default.contentsOfDirectory(atPath: folder.path)) ?? []).filter { $0.hasSuffix(".csv") }
+        guard let latest = names.max() else {
+            store.lastError = "还没有导入清单：1.36 起，每次从存储卡导入都会记一份"
+            return
+        }
+        AppRuntime.revealInFinder([folder.appendingPathComponent(latest)])
+    }
+
     @ViewBuilder private var folderMenuItems: some View {
         Button("选择文件夹...") { pickFolder() }
         // 插卡时会自己问；这条给「卡早就插着、当时点了不导入」的时候用。
         Button("从存储卡导入...") {
             NotificationCenter.default.post(name: .cardImportRequested, object: nil)
         }
+        Button("看导入清单") { revealImportManifests() }
+            .help("每次导卡都记一份：导了哪些文件、多大、SHA-256（CSV，在访达里打开那个文件夹）")
         // 「废片移到废纸篓」从「导出」挪到这里（优化分析 NU5）：它动的是这一场文件夹里的原片，和打开、导卡、重新定位、
         // 移除历史记录是一类（Lightroom 的「删除被拒绝的照片」也在图库 / 照片菜单，不在导出里）；「导出」只留往外写文件的。
         // 顶栏在 1280pt 已经挤满，不另加按钮。

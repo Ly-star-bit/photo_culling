@@ -234,7 +234,20 @@ final class BatchStore: ObservableObject {
     /// 导完、还没打开的那批（BatchView 闲着就马上打开；正在挑片 / 审片就留一条横幅等用户点）。
     @Published var finishedImport: CardImporter.FinishedImport?
     /// 还在排队等着导的卡（CardImportCenter 维护）：有排队的，导完这张先不打开、不分析，等最后一张导完再一起。
-    @Published var queuedCardImports = 0
+    @Published var queuedCardImports = 0 {
+        didSet {
+            // 排队的没了：轮到后台导视频。下一拍再看 —— 排队的那张可能正要开始导（先出队、再开始）。
+            if queuedCardImports == 0, oldValue != 0 { DispatchQueue.main.async { [weak self] in self?.videoLane.pump() } }
+        }
+    }
+    /// 视频在后台导（CardImportJobs.swift）：照片导完就放开界面，视频自己一条进度。
+    private(set) lazy var videoLane = VideoImportLane(store: self)
+    /// 后台导视频导到百分之几（5% 一档，页签上用）；没在导 = nil。
+    @Published var videoPercent: Int?
+    /// 导完、没出问题的卡（横幅：核对过了、可以格式化、推出存储卡）。
+    @Published var cardsDone: [CardImporter.CardDone] = []
+    /// 推出存储卡：自检里换成假的。
+    var cardEjector: @Sendable (URL) -> String? = CardEjector.eject
     /// 正在导的那张卡（CardImportCenter 据此不再为同一张卡弹确认框）。
     @Published var importingSource: URL?
     /// 每导完（或导失败）一张加一：BatchView 按这个时刻决定要不要打开 finishedImport。不按 isRunning 落下来

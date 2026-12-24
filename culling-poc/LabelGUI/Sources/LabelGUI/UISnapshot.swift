@@ -13,6 +13,7 @@ import AppKit
 /// LabelGUI --batch-ui <photo_dir> <out.png> --body-clock-ui   （状态栏「N 台机身」点开的按机身对时面板）
 /// LabelGUI --batch-ui <photo_dir> <out.png> --shortcuts-ui [--shortcuts-page 批量处理|水印|拼图|暗房]
 ///     （快捷键一览：键盘按钮、? 键、「帮助 › 快捷键一览」弹的那张表，翻到这一页；不给 = 批量处理）
+///     --card-banners：批量页底下那几条存储卡横幅（后台导视频的进度、导完可以格式化 / 推出存储卡）
 /// 都可以加 --events "move:x,y;click:x,y;dblclick:x,y;rclick:x,y;scroll:x,y,dy;wait:0.2"：截图前在这个离屏窗口上发假鼠标
 ///     （坐标 = 截图上的点，左上原点）。能送到的：悬停（onHover）、单击 / 双击（Button、TapGesture、AppKit 控件）、滚动区；
 ///     rclick 只打印这里的右键菜单有哪几项、不弹。送不到的：拖放、捏合、靠事件监听接鼠标的地方（拼图画布的 ⌘滚轮、右键）、
@@ -120,6 +121,21 @@ enum BatchUISnapshot {
         // 存储卡导入的两条横幅：--import-notice "文字" 假装有导入提醒；--finished-import 假装导完一批还没打开
         // （同时假装有任务在跑，不然 BatchView 一出来就把它打开了）。
         if let notice = option("--import-notice") { store.importNotice = notice }
+        // --card-banners：后台导视频那条进度、导完三种样子（可以格式化 / 格式化前看一眼 / 推不出来）。
+        if args.contains("--card-banners") {
+            let card = URL(fileURLWithPath: "/Volumes/EOS_DIGITAL")
+            store.videoLane.showForSnapshot(.init(
+                card: "EOS_DIGITAL", source: card,
+                text: CardImporter.progressLine("", files: 3, of: 8, bytes: 21 << 30, of: 64 << 30, elapsed: 80)
+                    .trimmingCharacters(in: .whitespaces), fraction: 0.33))
+            store.cardsDone = [
+                .init(card: "A7M4", source: card, text: "存储卡「A7M4」：312 张、8 个视频导进来了，都从盘上重读核对过。可以格式化了", safe: true),
+                .init(card: "Z8", source: card, text: "存储卡「Z8」：96 张导进来了，另备份了 192 个文件，都从盘上重读核对过。格式化之前看一眼：" +
+                    "4 个视频没导（「视频也导入」关着）；2 个其他文件没导入（如 DSC_0001.WAV）", safe: false),
+                .init(card: "R5", source: card, text: "存储卡「R5」：3 个视频导到了 图片 › 20261223 › 视频，都从盘上重读核对过。可以格式化了", safe: true,
+                      eject: .failed("可能有别的程序正在用它")),
+            ]
+        }
         if args.contains("--finished-import") {
             store.finishedImport = CardImporter.FinishedImport(folder: dir, analyze: true, shots: 128)
             store.isRunning = true
