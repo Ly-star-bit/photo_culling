@@ -479,6 +479,8 @@ struct CardImportSheet: View {
         if let backup = plan.backup, backup.fileCount > 0 { return "都导进来了，备份里还缺 \(backup.fileCount) 个文件" }
         if plan.cardFiles == 0 && plan.videoCount == 0 { return "卡上没有能导入的照片和视频" }
         if plan.videos.leftOut > 0 { return plan.cardFiles == 0 ? "卡上只有视频，现在不导视频" : "没有新照片，现在不导视频" }
+        if plan.goneText != nil { return "以前导入过，可有些电脑上已经找不到了" }
+        if plan.owedText != nil { return "以前导入过，可备份还没补全" }
         return hasImported(plan) ? "这张卡上的都导入过了" : "这些目标文件夹里都已经有了"
     }
 
@@ -711,6 +713,7 @@ struct CardImportSheet: View {
             }
             .font(.callout)
         }
+        dangers(plan)
         if let issue = plan.videos.folderIssue {
             row("exclamationmark.triangle", issue + "。把它改个名或挪走再导，不然只有照片导得进去")
         }
@@ -749,6 +752,28 @@ struct CardImportSheet: View {
         if let other = plan.otherFilesText {
             row("doc.questionmark", "卡上还有 " + other)
         }
+    }
+
+    /// 格式化之前要知道的：这张卡上的可能是唯一一份。
+    @ViewBuilder
+    private func dangers(_ plan: CardImporter.Plan) -> some View {
+        if let gone = plan.goneText {
+            warningRow(gone + "——卡上这份可能是唯一一份。要重新导就勾下面「以前导入过的也再导一遍」")
+        }
+        if let owed = plan.owedText {
+            warningRow(owed + "。要补：开着「同时备份」、勾下面「以前导入过的也再导一遍」，导进原来那个文件夹")
+        }
+        if let empty = plan.emptyFilesText { warningRow(empty + "。先别格式化这张卡") }
+        if let stray = plan.strayPhotosText { warningRow(stray + "。格式化之前自己拷出来") }
+    }
+
+    private func warningRow(_ text: String) -> some View {
+        Label {
+            Text(text).fixedSize(horizontal: false, vertical: true)
+        } icon: {
+            Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(AppPalette.warning)
+        }
+        .font(.callout)
     }
 
     private func hasImported(_ plan: CardImporter.Plan) -> Bool {
@@ -830,7 +855,7 @@ struct CardImportSheet: View {
                     .help("放进导入位置里的「视频」子文件夹。照片先导完、先打开，视频在后台接着导，同样校验、绝不覆盖；开着备份也备份一份。记住这个选择，以后插卡照它来")
             }
             // 第二份备份（Photo Mechanic 的 Secondary、Lightroom 的「Make a Second Copy To」）。
-            if plan.hasNew || plan.backup != nil {
+            if plan.hasNew || plan.backup != nil || plan.owedText != nil {
                 Toggle("同时备份一份到另一块盘", isOn: Binding(
                     get: { center.settings.backupOn && !offer.skipBackup },
                     set: { center.setBackupEnabled($0) }))
@@ -868,25 +893,46 @@ struct CardImportSheet: View {
                 }
             }
         }
-        HStack {
-            // 插卡时最让人放心的这句：以前是 .caption + 系统三级灰，2.20:1（UX-12）。hintText = 11pt + 主题的二级字（每套 ≥ 4.5:1）。
-            Text("只复制，不会删除或改动存储卡上的任何文件")
-                .hintText()
-            Spacer()
-            if canImport {
-                Button("不导入") { center.dismiss() }
-                    .keyboardShortcut(.cancelAction)
-                Button(importTitle(offer.plan)) {
-                    onImport()
-                    center.confirm(analyzeAfter: analyzeAfter)
-                }
-                .keyboardShortcut(.defaultAction)
-                .buttonStyle(.accentProminent)
-                .disabled(blockedByOtherTask)
-            } else {
-                Button(offer.planning ? "不导入" : "好") { center.dismiss() }
-                    .keyboardShortcut(.cancelAction)
+        // 一行放得下就一行；带视频时按钮上的字长，放不下就把那句说明挪到上面一行，别把按钮截成「3 张 + 1…」。
+        ViewThatFits(in: .horizontal) {
+            HStack {
+                safetyNote.fixedSize()
+                Spacer()
+                footerButtons(offer, canImport: canImport)
             }
+            VStack(alignment: .leading, spacing: 8) {
+                safetyNote
+                HStack {
+                    Spacer()
+                    footerButtons(offer, canImport: canImport)
+                }
+            }
+        }
+    }
+
+    /// 插卡时最让人放心的这句：以前是 .caption + 系统三级灰，2.20:1（UX-12）。hintText = 11pt + 主题的二级字（每套 ≥ 4.5:1）。
+    private var safetyNote: some View {
+        Text("只复制，不会删除或改动存储卡上的任何文件")
+            .hintText()
+    }
+
+    @ViewBuilder
+    private func footerButtons(_ offer: CardImportCenter.Offer, canImport: Bool) -> some View {
+        if canImport {
+            Button("不导入") { center.dismiss() }
+                .keyboardShortcut(.cancelAction)
+                .fixedSize()
+            Button(importTitle(offer.plan)) {
+                onImport()
+                center.confirm(analyzeAfter: analyzeAfter)
+            }
+            .keyboardShortcut(.defaultAction)
+            .buttonStyle(.accentProminent)
+            .disabled(blockedByOtherTask)
+            .fixedSize()
+        } else {
+            Button(offer.planning ? "不导入" : "好") { center.dismiss() }
+                .keyboardShortcut(.cancelAction)
         }
     }
 }

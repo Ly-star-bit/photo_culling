@@ -91,6 +91,14 @@ extension CardImporter {
         let videosOff = outcomes.map(\.videosLeftOut).max() ?? 0
         if videosOff > 0 { left.append("\(videosOff) 个视频没导（「视频也导入」关着）") }
         if let other = plans.compactMap(\.otherFilesText).first { left.append(other) }
+        // 卡上的东西第一段就全扫过一遍（只有视频的卡：那一段也扫）。
+        if let empty = first.emptyFilesText { left.append(empty) }
+        if let stray = first.strayPhotosText { left.append(stray) }
+        // 照片按第一段、视频按最后一段数（和下面「不在原来位置」一样）。
+        let owedShots = first.backupOwed, owedClips = last.videos.backupOwed
+        if owedShots + owedClips > 0 {
+            left.append("\(Plan.countsText(owedShots, owedClips))上次备份没写成、备份里到现在还没有（要补：开着第二份备份再插这张卡、勾「以前导入过的也再导一遍」，导进原来那个文件夹）")
+        }
         // 照片按第一段开始时看到的算（两段之间用户可能已经在挑片、挪废片了），视频按最后一段的。
         let goneShots = first.importedGone, goneClips = last.videos.importedGone
         if goneShots + goneClips > 0 {
@@ -350,7 +358,8 @@ final class VideoImportLane: ObservableObject, QuitExportTarget {
             defer { sleepGuard.end() }
             let fresh: CardImporter.Plan
             do {
-                fresh = try CardImporter.replan(job.plan, part: .videos, ledgerURL: ledgerURL, cancel: flag)
+                fresh = try CardImporter.replan(job.plan, part: job.photos == nil ? .videosAlone : .videos,
+                                                ledgerURL: ledgerURL, cancel: flag)
             } catch {
                 await MainActor.run { [weak self] in
                     live.on = false

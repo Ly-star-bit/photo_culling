@@ -1293,6 +1293,106 @@ if not ROOT_USER:
           and "先别格式化" in r.stdout, line)
     os.chmod(os.path.join(c, "DCIM/100_PANA/P1000002.JPG"), 0o644)
 
+def not_safe(r):
+    """这一趟没说「可以格式化了」、也没推出卡。"""
+    return SAFE not in r.stdout and EJECT not in r.stdout
+
+
+def store(card, data, dest, *extra):
+    return run_card(card, data, dest, "--via-store", "--no-analyze", "--eject", *extra)
+
+
+print("W6. 照片导过、电脑上删了，卡上又拍了视频（只有视频要导、没有照片那一段）：说出照片不在了，不推出卡")
+c = mkcard("card_w6", {"DCIM/100_PANA/P1000001.JPG": rand(9001), "DCIM/100_PANA/P1000002.JPG": rand(9002)})
+d, data = os.path.join(WORK, "dest_w6"), os.path.join(WORK, "data_w6")
+r = store(c, data, d)
+check(SAFE in done_line(r), "第一次：可以格式化")
+for name in ("P1000001.JPG", "P1000002.JPG"):
+    os.remove(os.path.join(d, name))
+open(os.path.join(c, "DCIM/100_PANA/A0000001.MOV"), "wb").write(rand(9003))
+r = run_card(c, data, d, "--plan-only")
+check("格式化前注意：2 张以前导过、现在已经不在原来的位置了" in r.stdout, "确认框那份计划就说了")
+r = store(c, data, d)
+line = done_line(r)
+check("1 个视频导到了" in line and "2 张以前导过、现在已经不在原来的位置了" not in line.split("。格式化之前看一眼：")[0]
+      and "2 张照片以前导过、已经不在原来的位置了" in line and not_safe(r), line)
+
+print("W7. 备份没写成、没补就再插：一直不说可以格式化；补上了才说")
+bfiles = {"DCIM/100_PANA/P1000001.JPG": rand(9011)}
+c = mkcard("card_w7", bfiles)
+d, data, broot = os.path.join(WORK, "dest_w7"), os.path.join(WORK, "data_w7"), os.path.join(WORK, "backup_w7")
+bdest = os.path.join(broot, "dest_w7")
+os.makedirs(broot)
+run_card(c, data, d, "--backup", broot, "--backup-full-at", "1")      # 第 1 次备份当成盘满
+check(listing(d) == ["P1000001.JPG"] and listing(bdest) == [], "主目标有、备份没有")
+open(os.path.join(c, "DCIM/100_PANA/P1000002.JPG"), "wb").write(rand(9012))
+r = store(c, data, d, "--backup", broot)
+line = done_line(r)
+check(listing(bdest) == ["P1000002.JPG"] and "1 张上次备份没写成" in line and not_safe(r), line)
+open(os.path.join(c, "DCIM/100_PANA/P1000003.JPG"), "wb").write(rand(9013))
+r = store(c, data, d)                                                  # 这次不备份：欠的照旧欠着
+line = done_line(r)
+check("1 张上次备份没写成" in line and not_safe(r), line)
+r = run_card(c, data, d, "--backup", broot, "--reimport", "--backup-full-at", "1")     # 来补、又没补成
+check("P1000001.JPG" not in listing(bdest), "补备份那一步也失败了")
+open(os.path.join(c, "DCIM/100_PANA/P1000004.JPG"), "wb").write(rand(9014))
+r = store(c, data, d, "--backup", broot)
+check("上次备份没写成" in done_line(r) and not_safe(r), done_line(r))
+r = store(c, data, d, "--backup", broot, "--reimport")                 # 补上
+check(listing(bdest) == [f"P100000{i}.JPG" for i in range(1, 5)], f"备份补齐（{listing(bdest)}）")
+open(os.path.join(c, "DCIM/100_PANA/P1000005.JPG"), "wb").write(rand(9015))
+r = store(c, data, d, "--backup", broot)
+line = done_line(r)
+check("上次备份没写成" not in r.stdout and SAFE in line and EJECT in r.stdout, line)
+
+print("W7b. 视频的备份没写成：一样记着")
+c = mkcard("card_w7b", {"DCIM/100_PANA/A0000001.MOV": rand(9021)})
+d, data, broot = os.path.join(WORK, "dest_w7b"), os.path.join(WORK, "data_w7b"), os.path.join(WORK, "backup_w7b")
+os.makedirs(broot)
+run_card(c, data, d, "--backup", broot, "--backup-full-at", "1")
+open(os.path.join(c, "DCIM/100_PANA/A0000002.MOV"), "wb").write(rand(9022))
+r = store(c, data, d, "--backup", broot)
+line = done_line(r)
+check("1 个视频上次备份没写成" in line and not_safe(r), line)
+
+print("W7c. 备份里同名的是别的文件（没法备份）：下次插卡还记得")
+c = mkcard("card_w7c", {"DCIM/100_PANA/P1000001.JPG": rand(9031)})
+d, data, broot = os.path.join(WORK, "dest_w7c"), os.path.join(WORK, "data_w7c"), os.path.join(WORK, "backup_w7c")
+os.makedirs(os.path.join(broot, "dest_w7c"))
+os.makedirs(d)
+shutil.copyfile(os.path.join(c, "DCIM/100_PANA/P1000001.JPG"), os.path.join(d, "P1000001.JPG"))   # 主目标里早就有
+open(os.path.join(broot, "dest_w7c", "P1000001.JPG"), "wb").write(rand(500))                     # 备份里同名的是别的
+run_card(c, data, d, "--backup", broot)
+open(os.path.join(c, "DCIM/100_PANA/P1000002.JPG"), "wb").write(rand(9032))
+r = store(c, data, d, "--backup", broot)
+line = done_line(r)
+check("1 张上次备份没写成" in line and not_safe(r), line)
+
+print("W8. 0 字节的照片、视频（DCIM 里、相机视频文件夹里）：点名，不说可以格式化")
+c = mkcard("card_w8", {"DCIM/100_PANA/P1000001.JPG": rand(9041), "DCIM/100_PANA/P1000002.JPG": b"",
+                       "DCIM/100_PANA/A0000001.MOV": b"", "PRIVATE/M4ROOT/CLIP/C0001.MP4": b""})
+r = run_card(c, os.path.join(WORK, "data_w8p"), os.path.join(WORK, "dest_w8p"), "--plan-only")
+check("格式化前注意：3 个文件是 0 字节（如 DCIM/100_PANA/A0000001.MOV）" in r.stdout, "确认框那份计划就说了")
+r = store(c, os.path.join(WORK, "data_w8"), os.path.join(WORK, "dest_w8"))
+line = done_line(r)
+check("3 个文件是 0 字节" in line and not_safe(r), line)
+
+print("W9. DCIM 以外的照片：不导、可点名；相机视频文件夹里的缩略图不算")
+thumbs = {"DCIM/100_PANA/P1000001.JPG": rand(9051), "PRIVATE/M4ROOT/CLIP/C0001.MP4": rand(9052),
+          "PRIVATE/M4ROOT/THMBNL/C0001T01.JPG": rand(900), "CONTENTS/ICON/0001AB.BMP": rand(900),
+          "MISC/THM/100/DJI_0001.JPG": rand(900), "XFVC/REEL_001/A001_0001.JPG": rand(900)}
+c = mkcard("card_w9a", thumbs)
+r = store(c, os.path.join(WORK, "data_w9a"), os.path.join(WORK, "dest_w9a"))
+check("DCIM 以外" not in r.stdout and SAFE in done_line(r), f"只有缩略图：照常说可以格式化（{done_line(r)}）")
+c = mkcard("card_w9b", {**thumbs, "IMG_9001.JPG": rand(901), "我的照片/IMG_9002.JPG": rand(902)})
+d = os.path.join(WORK, "dest_w9b")
+r = run_card(c, os.path.join(WORK, "data_w9p"), d, "--plan-only")
+check("格式化前注意：DCIM 以外还有 2 张照片没导" in r.stdout, "确认框那份计划就说了")
+r = store(c, os.path.join(WORK, "data_w9b"), d)
+line = done_line(r)
+check("DCIM 以外还有 2 张照片没导" in line and "IMG_9001.JPG" in line and not_safe(r)
+      and listing(d) == ["P1000001.JPG", "视频"], line)
+
 print("W4. 重读校验真的从盘上读：写完、校验之前，文件一页都不在内存里")
 c = mkcard("card_w4", {"DCIM/100_PANA/P1000001.JPG": rand(3_000_001), "DCIM/100_PANA/A0000001.MOV": rand(1 << 20) * 30})
 r = run_card_env(c, os.path.join(WORK, "data_w4"), os.path.join(WORK, "dest_w4"), {"LABELGUI_TEST_CACHE_PROBE": "1"})
