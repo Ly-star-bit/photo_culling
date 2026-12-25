@@ -4,8 +4,9 @@
 # - push main：check job 先查这个提交在这个 workflow 里有没有绿过的 push run（任何分支都算）：绿过就整个跳过；没绿过
 #   （比如直接往 main 推了没测过的提交）照旧完整跑。
 # - push v* tag：绿过、而且那次的 DMG 还在 → 不重编、不重测，restamp job 下载那份 DMG、版本号换成 tag 的（feature 上打的
-#   包版本号是 0.1，见 build_app.sh）、重签，release job 照旧发 Release（附 release-notes/<tag>.md）；没绿过 / 产物过期了
-#   → 照旧完整跑再发。tag 上另有发版门禁（release-gate）：release-notes/<tag>.md 不在、WhatsNew 的表和 tag 对不上就红、不发。
+#   包版本号是 0.1，见 build_app.sh）、重签，release job 建草稿 Release（附 release-notes/<tag>.md，网页上点 Publish 才
+#   公开）；没绿过 / 产物过期了 → 照旧完整跑再建。tag 上另有发版门禁（release-gate）：release-notes/<tag>.md 不在、
+#   WhatsNew 的表和 tag 对不上就红、不建。
 # 发版流程：feature 推上去等绿 → 合进 main 推上去（秒过）→ 打 tag（直接用 feature 那次的包）。
 # 完整跑分三个 macOS job（优化分析 2026-11-18 CH-02；以前十几步测试串在编译后面同一个 job 里，23 分钟）：build 编译、打包、
 # 打包后的检查（要 DMG 里那份二进制的都在这里，含 MCP 冒烟）、传产物；build 绿了 test-bridge（实时桥 + 命令行回归）和
@@ -495,7 +496,7 @@ jobs:
         with:
           name: PhotoCulling-dSYM
 
-      - name: 发布 Release
+      - name: 建草稿 Release
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
@@ -514,6 +515,8 @@ jobs:
           NOTES="release-notes/${GITHUB_REF_NAME}.md"
           NOTES_ARGS=()
           if [ -f "$NOTES" ]; then NOTES_ARGS=(--notes-file "$NOTES"); fi
+          # 推 tag 只建草稿（--draft，用户 2026-12-25 定的「打 tag 不发版」）：附件和正文都备好，网页上点 Publish 才公开，
+          # 公开前 releases/latest 不指向它。别在网页上另建一个 Release 顶掉它 —— 固定下载链接要靠它带的 PhotoCulling.dmg。
           # Release 已存在就只补/换资产（有说明文件就顺手换正文）：半途失败后点 "Re-run jobs" 时
           # gh release create 会以 422 already_exists 再次失败。
           if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
@@ -521,6 +524,7 @@ jobs:
             if [ -f "$NOTES" ]; then gh release edit "$GITHUB_REF_NAME" --notes-file "$NOTES"; fi
           else
             gh release create "$GITHUB_REF_NAME" "${ASSETS[@]}" \
+              --draft \
               --title "选片工具 $GITHUB_REF_NAME" \
               "${NOTES_ARGS[@]}" \
               --generate-notes
