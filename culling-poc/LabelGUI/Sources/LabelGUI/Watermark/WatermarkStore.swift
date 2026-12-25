@@ -37,12 +37,31 @@ final class WatermarkStore: ObservableObject {
 
     // MARK: - Published state
 
-    @Published var photos: [URL] = []
+    @Published var photos: [URL] = [] { didSet { followShoot() } }
     @Published var selectedPhoto: URL?
     @Published var signatureURL: URL? { didSet { loadSignature(); schedulePreview(); scheduleSave() } }
     @Published var config = WatermarkEngine.Config() { didSet { schedulePreview(); scheduleSave() } }
     @Published var options = WatermarkEngine.ExportOptions() { didSet { scheduleSave() } }
-    @Published var outputDir: URL? { didSet { scheduleSave() } }
+    @Published var outputDir: URL? {
+        didSet {
+            scheduleSave()
+            if !settingShootOutput { rememberOutput() }
+        }
+    }
+    /// 导出目录按场次记（优化分析第二轮 15）：以前全局只记一个，给 B 客户导出默认进 A 客户的文件夹。场次 = 照片的
+    /// 拍摄文件夹；没选过的场次默认它里面的「水印导出/」（分析时跳过）。新的在后，最多记 200 场。
+    private var shootOutputs: [ShootOutput] = []
+    struct ShootOutput: Codable, Equatable { var shoot: String; var output: String }
+    /// 升级前全局记着的那个：原样留在 state.json（老版本照样读得到），新版里导成过一次就不再提。
+    private var legacyOutputPath: String?
+    private var legacyOutputRetired = false
+    /// 现在的列表算在哪一场（列表里有它的照片就不换）；nil = 列表是空的。
+    private var outputShoot: URL?
+    /// 列表还空着时选的目录：下一场照片进来用它。
+    private var pendingOutput: URL?
+    private var settingShootOutput = false
+    /// 批量页开着的那一场装着这张照片时返回它（AppModel 接上）；nil = 照片所在的文件夹往上推（同 ExportFolderGuard）。
+    var sessionShoot: ((URL) -> URL?)?
     @Published private(set) var presets: [String: WatermarkEngine.Config] = [:]
     /// 预设里的导出设置（尺寸、锐化、质量、文件名……，优化分析 gap 复核补 2）：和 `presets` 同名一一对应，单独一个字典 ——
     /// `presets` 的样子不能变（拼图检视器「预设 ▸」、--collage 读 state.json 都按 [名字: Config] 用）。老预设没有这一项 =
@@ -77,6 +96,9 @@ final class WatermarkStore: ObservableObject {
     private var noticeTask: Task<Void, Never>?
     private var saveTask: Task<Void, Never>?
     private var terminateObserver: NSObjectProtocol?
+    /// 有盘挂上时再读一遍开 app 时读不到的签名图。
+    private var mountObserver: NSObjectProtocol?
+    private var sourceObserver: NSObjectProtocol?
     /// 批量导出的取消开关：几百张全尺寸重编码要跑很久，选错输出目录时
     /// 之前只能干等或强退 app。
     private var exportCancelled = false
@@ -104,10 +126,16 @@ final class WatermarkStore: ObservableObject {
         var presets: [String: WatermarkEngine.Config] = [:]
         /// 预设带的导出设置（键 = 预设名）。单独一个键：老版本读新文件照样读得出 presets（只是不认这一项）。
         var presetOptions: [String: WatermarkEngine.ExportOptions] = [:]
+        /// 按场次记的导出目录；`outputPath` 只是升级前的那个全局值。
+        var shootOutputs: [ShootOutput]?
+        var outputPathRetired: Bool?
 
         init(config: WatermarkEngine.Config, options: WatermarkEngine.ExportOptions,
              signaturePath: String?, outputPath: String?, presets: [String: WatermarkEngine.Config],
-             presetOptions: [String: WatermarkEngine.ExportOptions] = [:]) {
+             presetOptions: [String: WatermarkEngine.ExportOptions] = [:],
+             shootOutputs: [ShootOutput]? = nil, outputPathRetired: Bool? = nil) {
+            self.shootOutputs = shootOutputs
+            self.outputPathRetired = outputPathRetired
             self.config = config
             self.options = options
             self.signaturePath = signaturePath
@@ -126,6 +154,8 @@ final class WatermarkStore: ObservableObject {
             presets = (try? c.decodeIfPresent([String: WatermarkEngine.Config].self, forKey: .presets)) ?? nil ?? presets
             presetOptions = (try? c.decodeIfPresent([String: WatermarkEngine.ExportOptions].self, forKey: .presetOptions))
                 ?? nil ?? presetOptions
+            shootOutputs = (try? c.decodeIfPresent([ShootOutput].self, forKey: .shootOutputs)) ?? nil
+            outputPathRetired = (try? c.decodeIfPresent(Bool.self, forKey: .outputPathRetired)) ?? nil
         }
     }
 
@@ -138,6 +168,24 @@ final class WatermarkStore: ObservableObject {
             forName: NSApplication.willTerminateNotification, object: nil, queue: .main
         ) { [weak self] _ in
             MainActor.assumeIsolated { self?.flushSave() }
+        }
+        mountObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didMountNotification, object: nil, queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated { self?.reloadSignatureIfNeeded() }
+        }
+        // 原图被覆盖保存过（SourceRefresh）：这几张缓着的预览底图作废。
+        sourceObserver = NotificationCenter.default.addObserver(
+            forName: .sourcesReplaced, object: nil, queue: .main
+        ) { [weak self] note in
+            let paths = Set(note.userInfo?["paths"] as? [String] ?? [])
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                let gone = self.previewCache.keys.filter { paths.contains($0.path) }
+                guard !gone.isEmpty else { return }
+                gone.forEach(self.evictPreview)
+                if let selected = self.selectedPhoto, gone.contains(selected) { self.schedulePreview() }
+            }
         }
     }
 
@@ -153,6 +201,7 @@ final class WatermarkStore: ObservableObject {
         if isExporting { return "正在导出" }
         if photos.isEmpty { return "先导入照片" }
         if outputDir == nil { return "先选择输出目录" }
+        if let reason = signatureUnavailableReason { return reason }
         if !hasWatermarkContent { return "没有任何水印内容 — 选签名图或启用文字/相框" }
         return nil
     }
@@ -166,7 +215,9 @@ final class WatermarkStore: ObservableObject {
         var missing: [String] = []
         if photos.isEmpty { missing.append("导入照片") }
         if outputDir == nil { missing.append("选输出目录") }
-        if !hasWatermarkContent {
+        if signatureUnavailable {
+            missing.append("签名图读不到「\(signatureURL?.lastPathComponent ?? "")」（挂上盘、换一张，或关掉「签名图水印」）")
+        } else if !hasWatermarkContent {
             // 「签名图水印」默认勾着，可没选 PNG 不算有内容 —— 这一样最不好猜（UX-10）。
             if needsSignatureFile {
                 missing.append(signatureURL == nil ? "选一张签名 PNG（或开 EXIF 文字 / 相框）"
@@ -178,9 +229,21 @@ final class WatermarkStore: ObservableObject {
         return missing
     }
 
-    /// 签名图水印开着、签名图没选（或读不出来）、别的水印也没开：导出就差这一样，「选择 PNG 签名…」按钮描一圈提醒色（UX-10）。
+    /// 签名图水印开着、签名图没选（或读不出来）、别的水印也没开，或者选过的那张现在读不到：导出就差这一样，
+    /// 「选择 PNG 签名…」按钮描一圈提醒色（UX-10）。
     var needsSignatureFile: Bool {
-        config.signatureEnabled && signatureImage == nil && !hasWatermarkContent
+        config.signatureEnabled && signatureImage == nil && (signatureURL != nil || !hasWatermarkContent)
+    }
+
+    /// 签名图水印开着、选过签名，现在却读不到（外置盘没挂上、文件挪走了、坏了）：批量导出拦下 —— 照常导的话，
+    /// 开着 EXIF 文字 / 相框时会悄悄出一批没签名的交付件。
+    var signatureUnavailable: Bool { config.signatureEnabled && signatureURL != nil && signatureImage == nil }
+
+    var signatureUnavailableReason: String? {
+        guard signatureUnavailable, let url = signatureURL else { return nil }
+        let why = FileManager.default.fileExists(atPath: url.path)
+            ? "读不出来（文件坏了，或者没有权限）" : "读不到（放它的盘没挂上，或者文件挪走、改名了）"
+        return "签名图「\(url.lastPathComponent)」\(why)：挂上盘、重新选一张，或者把「签名图水印」关掉"
     }
 
     /// 当前参数与哪个预设完全一致（有就打勾）。带导出设置的预设要水印参数和导出设置都一样（以前只比水印参数：两个只差
@@ -230,10 +293,76 @@ final class WatermarkStore: ObservableObject {
     /// 带不进拼图的原因（按钮 tooltip）；nil = 能带。
     var collageBlockedReason: String? {
         guard !canSendToCollage else { return nil }
+        if let reason = signatureUnavailableReason { return reason }
         if config.frame.enabled || config.canvasRatio.enabled {
             return "相框 / 画布比例进不了拼图（只在水印页单张导出时生效）—— 开签名或文字再带过去"
         }
         return "没有签名也没有文字 — 选签名图或启用文字"
+    }
+
+    // MARK: - 导出目录按场次记
+
+    private func shoot(of photo: URL) -> URL {
+        (sessionShoot?(photo) ?? ExportFolderGuard.photoShootRoot(photo.deletingLastPathComponent())).standardizedFileURL
+    }
+
+    private func remembered(_ shoot: URL) -> URL? {
+        shootOutputs.last { $0.shoot == shoot.path }.map { URL(fileURLWithPath: $0.output) }
+    }
+
+    private func remember(_ shoot: URL, _ dir: URL) {
+        shootOutputs.removeAll { $0.shoot == shoot.path }
+        shootOutputs.append(ShootOutput(shoot: shoot.path, output: dir.path))
+        if shootOutputs.count > 200 { shootOutputs.removeFirst(shootOutputs.count - 200) }
+        scheduleSave()
+    }
+
+    /// 人选了输出目录（面板、「改用 水印导出/」、命令行）：记在现在这一场上；列表还空着就留给下一场。
+    private func rememberOutput() {
+        guard let outputShoot else {
+            pendingOutput = outputDir
+            return
+        }
+        if let outputDir { remember(outputShoot, outputDir) }
+    }
+
+    /// 列表换了场次：这一场选过的照旧，没选过的用自己的默认「水印导出/」（默认目录在存储卡上就留空，让人选）。
+    /// 升级前全局记着的那个本来就在这一场里面时接着用它。
+    private func followShoot() {
+        guard !photos.isEmpty else {
+            outputShoot = nil
+            return
+        }
+        if let current = outputShoot, photos.contains(where: { shoot(of: $0).path == current.path }) { return }
+        let next = shoot(of: photos[0])
+        outputShoot = next
+        if let chosen = pendingOutput {
+            pendingOutput = nil
+            remember(next, chosen)
+            return
+        }
+        let fallback = next.appendingPathComponent(ExportFolderGuard.watermarkSubfolder)
+        let inShoot = legacyOutputPath.flatMap {
+            ExportFolderGuard.isInside($0, next) ? URL(fileURLWithPath: $0) : nil
+        }
+        settingShootOutput = true
+        outputDir = remembered(next) ?? inShoot ?? (cardRefusal?(fallback) == nil ? fallback : nil)
+        settingShootOutput = false
+    }
+
+    /// 升级前全局记着的导出目录：这一场还没选过、现在又不是导到那儿，状态栏提一句，免得找不到以前导的东西。
+    var legacyOutputHint: URL? {
+        guard !legacyOutputRetired, let outputShoot, remembered(outputShoot) == nil, let legacy = legacyOutputPath,
+              legacy != outputDir?.path, FileManager.default.fileExists(atPath: legacy) else { return nil }
+        return URL(fileURLWithPath: legacy)
+    }
+
+    /// 导成过一次：这一场记下用的目录，升级前那个目录的过渡到此为止。
+    private func settleOutput(_ shoot: URL?, _ dir: URL) {
+        if let shoot, remembered(shoot) == nil { remember(shoot, dir) }
+        guard !legacyOutputRetired, legacyOutputPath != nil else { return }
+        legacyOutputRetired = true
+        scheduleSave()
     }
 
     // MARK: - 照片导入
@@ -276,9 +405,12 @@ final class WatermarkStore: ObservableObject {
             schedulePreview()
         }
         if merge.added > 0 || !merge.replaced.isEmpty { lastError = nil }
-        if let text = WatermarkImportPairing.notice(for: merge, requested: !urls.isEmpty) {
-            setNotice(text)
+        var notes = [WatermarkImportPairing.notice(for: merge, requested: !urls.isEmpty)].compactMap { $0 }
+        if let outputShoot, let outputDir, merge.added > 0,
+           photos.contains(where: { shoot(of: $0).path != outputShoot.path }) {
+            notes.append("列表里不止一场的照片，这一批都导到 \(outputDir.path)")
         }
+        if !notes.isEmpty { setNotice(notes.joined(separator: "；")) }
     }
 
     /// 与选片流程打通：把当前批次的精选(+可用)直接拉进来加水印。
@@ -346,6 +478,22 @@ final class WatermarkStore: ObservableObject {
         }
     }
 
+    /// 上次读不到的签名图再读一遍，这回读到了返回 true。不发 objectWillChange：确认表菜单画视图时也走到这里。
+    @discardableResult
+    private func retrySignature() -> Bool {
+        guard signatureImage == nil, signatureURL != nil else { return false }
+        loadSignature()
+        return signatureImage != nil
+    }
+
+    /// 水印页出现、有盘挂上时：签名图能读到了就接上，预览跟着重画。
+    func reloadSignatureIfNeeded() {
+        guard retrySignature() else { return }
+        objectWillChange.send()
+        if let reason = lastError, reason.hasPrefix("签名图「") { lastError = nil }
+        schedulePreview()
+    }
+
     // MARK: - 实时预览
 
     func selectPhoto(_ url: URL) {
@@ -410,7 +558,7 @@ final class WatermarkStore: ObservableObject {
         }
         let task = Task.detached(priority: .userInitiated) { () -> PreviewBase? in
             guard let src = CGImageSourceCreateWithURL(url as CFURL, nil),
-                  let decoded = WatermarkEngine.decodeUpright(src, maxPixel: 1600) else { return nil }
+                  let decoded = WatermarkEngine.decodeUpright(src, url: url, maxPixel: 1600) else { return nil }
             return PreviewBase(image: decoded.image, fullWidth: decoded.fullWidth,
                                tags: WatermarkEngine.ExifTags(source: src))
         }
@@ -547,6 +695,11 @@ final class WatermarkStore: ObservableObject {
             lastError = "先选择输出目录"
             return
         }
+        retrySignature()
+        if let reason = signatureUnavailableReason {
+            lastError = reason
+            return
+        }
         guard hasWatermarkContent else {
             lastError = "没有任何水印内容 — 选签名图或启用文字/相框"
             return
@@ -591,6 +744,7 @@ final class WatermarkStore: ObservableObject {
         let opts = options
         let total = jobs.count
         let renamedCount = renamed
+        let shoot = outputShoot
 
         Task.detached { [weak self] in
             // 路数按这一批走哪条路、每路要多少内存定（优化分析 PP-01，见 DeliveryConcurrency）：原尺寸要整幅解，
@@ -676,6 +830,7 @@ final class WatermarkStore: ObservableObject {
                     if !overNames.isEmpty {
                         self.lastError = DeliveryEncoder.overLimitNote(overNames, maxMB: opts.maxMB)
                     }
+                    self.settleOutput(shoot, outputDir)
                     AppRuntime.revealInFinder([outputDir])
                 } else {
                     self.progressText = "导出结束: \(succeeded) 成功, \(failed.count) 失败"
@@ -707,7 +862,8 @@ final class WatermarkStore: ObservableObject {
     }
 
     /// 只拍快照、不发出去：拼图检视器「用水印页的设置」「预设 ▸」直接拿它套到当前拼图。`preset` = 用这个
-    /// 预设的设置（签名图还是水印页现在这张）；nil = 当前设置。签名读得出、签名开着才带签名。
+    /// 预设的设置（签名图还是水印页现在这张）；nil = 当前设置。签名开着就带上（读不到时拼图那边会说「签名图读不了」，
+    /// 不会悄悄只带文字）。
     func makeCollageRequest(_ action: WatermarkCollageRequest.Action,
                             preset: String? = nil) -> WatermarkCollageRequest {
         let presetConfig = preset.flatMap { presets[$0] }
@@ -715,7 +871,7 @@ final class WatermarkStore: ObservableObject {
         // 拼图只用水印参数：认预设名也只比水印参数（预设带的导出设置和拼图无关，和 --collage 读 state.json 时一样）。
         return WatermarkCollageRequest(
             action: action, config: cfg,
-            signatureURL: cfg.signatureEnabled && signatureImage != nil ? signatureURL : nil,
+            signatureURL: cfg.signatureEnabled ? signatureURL : nil,
             refShort: WatermarkCollageRequest.refShort(of: selectedPhoto ?? photos.first),
             presetName: presetConfig != nil ? preset : Self.presetName(matching: config, in: presets))
     }
@@ -724,8 +880,13 @@ final class WatermarkStore: ObservableObject {
     var hasSignature: Bool { signatureImage != nil }
 
     /// 选片确认表「带水印（用水印页的签名）」拍的只读快照：现在的设置 + 读出来的签名图，裁成确认表的角标
-    /// （ProofWatermark.make）。主线程取好交给后台画；nil = 签名、文字都没开（或签名图读不出来）。不改水印页任何东西。
-    func proofWatermark() -> ProofWatermark? { ProofWatermark.make(config: config, signature: signatureImage) }
+    /// （ProofWatermark.make）。主线程取好交给后台画；nil = 签名、文字都没开，或者签名开着却读不到（宁可不导，也不
+    /// 发一张只有文字、没签名的）。不改水印页任何东西。
+    func proofWatermark() -> ProofWatermark? {
+        retrySignature()
+        guard !signatureUnavailable else { return nil }
+        return ProofWatermark.make(config: config, signature: signatureImage)
+    }
 
     // MARK: - 预设
 
@@ -804,12 +965,14 @@ final class WatermarkStore: ObservableObject {
         presets = state.presets
         // 只留还在的预设的那份（手改 state.json 删了预设、没删这边的）。
         presetOptions = state.presetOptions.filter { state.presets[$0.key] != nil }
-        if let path = state.signaturePath, FileManager.default.fileExists(atPath: path) {
+        // 现在读不到（盘没挂上）也记着路径：以前直接忘掉，下次导出悄悄没签名。
+        if let path = state.signaturePath {
             signatureURL = URL(fileURLWithPath: path)
         }
-        if let path = state.outputPath {
-            outputDir = URL(fileURLWithPath: path)
-        }
+        // 升级前全局记着的导出目录不直接当默认：照片进来时按它们那一场定（followShoot）。
+        legacyOutputPath = state.outputPath
+        legacyOutputRetired = state.outputPathRetired ?? false
+        shootOutputs = state.shootOutputs ?? []
         // 上面的赋值会触发 didSet 里的 scheduleSave；刚读进来的东西没必要马上写回。
         saveTask?.cancel()
     }
@@ -832,8 +995,10 @@ final class WatermarkStore: ObservableObject {
     private func saveState() {
         let state = PersistState(config: config, options: options,
                                  signaturePath: signatureURL?.path,
-                                 outputPath: outputDir?.path,
-                                 presets: presets, presetOptions: presetOptions)
+                                 outputPath: legacyOutputPath,
+                                 presets: presets, presetOptions: presetOptions,
+                                 shootOutputs: shootOutputs.isEmpty ? nil : shootOutputs,
+                                 outputPathRetired: legacyOutputRetired ? true : nil)
         do {
             let data = try JSONEncoder().encode(state)
             try data.write(to: statePath, options: .atomic)

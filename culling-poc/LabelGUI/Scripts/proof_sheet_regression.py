@@ -22,6 +22,8 @@
 6. 文件名首尾带空格 / 句点（另一场：fixture 里三张改名成「 前空格」「后空格 」「点结尾.」，EC-05）：--proof-sheet --ids 导出，
    照页面复制的格式（data-name 原样一行一个，带备注的「名字 备注：…」）拼回复，--client-import 三张都认、备注都在、
    没认出是空的；认不出的行（「谢谢」）在带表号的回复里列进没认出，不悄悄丢。
+7. 微信里手打的回复：列表序号、「总共 2 张」「周六 3 点」、「(1)」不当表上编号；打错 / 不在这一场的第二个文件名进「没认出」，
+   不变成前一张的备注；按编号认的逐个列出来；发过两张不一样的表时说清按哪一张认、--sheet 能换。
 
 只写临时目录，跑完删掉。
 """
@@ -251,10 +253,62 @@ def run(binary, work):
     face_crops(lg, work, photos, picks, page_a, page_b)
     watermark(lg, work, photos, session, ids, picks, preview_hash, page_a)
     blank_watermark(lg, work, data, photos, session)
+    typed_replies(lg, work, photos, picks)
     edge_names(binary, work)
 
     print("确认表回归: " + ("全部通过" if not failures else "{} 条没过: {}".format(len(failures), "；".join(failures))))
     return 0 if not failures else 1
+
+
+def typed_replies(lg, work, photos, picks):
+    """微信里手打的几种回复（不带表号行）。表上第 1、2 张故意不在回复里：被当编号认进来就看得出。"""
+    def sheet(name, ids):
+        time.sleep(1.1)  # 表号到秒
+        p = lg("--proof-sheet", photos, "--out", os.path.join(work, "out", name), "--ids", ",".join(ids))
+        m = re.search(r"表号 (\S+) · ", p.stdout)
+        check(p.returncode == 0 and m is not None, "导出确认表 " + name, p.stdout + p.stderr)
+        return m.group(1) if m else ""
+
+    def ask(text, *extra):
+        path = os.path.join(work, "typed-reply.txt")
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(text + "\n")
+        r = lg("--client-import", photos, "--text", path, *extra)
+        def line(head):
+            v = next((l[len(head):] for l in r.stdout.splitlines() if l.startswith(head)), "-")
+            return "" if v == "-" else v
+        return line("认出: ").split(), line("没认出: "), line("备注: "), r.stdout
+
+    first = sheet("typed.html", picks)
+    a, b, c, d, e = picks
+    num = re.sub(r"^\D*", "", d)
+    for label, text, want in [
+        ("列表序号「1、」「2、」", "1、{}\n2、{}".format(c, d), [c, d]),
+        ("「总共 2 张」", "{}\n{}\n总共 2 张".format(c, d), [c, d]),
+        ("「周六 3 点」「12月24日」", "{} 周六 3 点来拿\n12月24日前要".format(c), [c]),
+        ("文件名后面的 (1) （1）", "{} (1)\n{}（1）".format(c, d), [c, d]),
+    ]:
+        got, miss, note, out = ask(text)
+        check(got == want, "手打回复：" + label + " 不当编号", "认出 {} · {}".format(got, out[-400:]))
+    for label, text, want, unknown in [
+        ("不在这一场的第二个文件名", "{}、DSCF9999".format(c), [c], "DSCF9999"),
+        ("带扩展名、打错的", "{}.jpg、DSCF99.jpg".format(c), [c], "DSCF99.jpg"),
+    ]:
+        got, miss, note, out = ask(text)
+        check(got == want and unknown in miss and unknown not in note, "手打回复：" + label + "进没认出、不变备注",
+              "认出 {} · 没认出 {} · 备注 {}".format(got, miss, note))
+    got, miss, note, out = ask("{}.jpg、{}.jpg".format(c, num))
+    check(got == [c, d] and not note, "手打回复：第二个只写了文件号 + .jpg 也认出、不变备注",
+          "认出 {} · 备注 {}".format(got, note))
+    got, miss, note, out = ask("{}，还有 2".format(c))
+    check(got == [c, b] and "预览: 按表上编号认的 1 张：2 → " + b in out, "手打回复：按编号认的逐个列出来", out[-500:])
+
+    sheet("typed-2.html", [c, d, e])       # 表上按网格顺序排：第 1 张是 c
+    got, miss, note, out = ask("1")
+    check(got == [c] and re.search(r"预览: 这一场发过 \d+ 张不一样的确认表", out) is not None,
+          "发过两张表：按最近那张认，并说清楚", out[-500:])
+    got, miss, note, out = ask("1", "--sheet", first)
+    check(got == [a], "发过两张表：--sheet 换成前一张认", "认出 {} · {}".format(got, out[-400:]))
 
 
 def face_strips(html):

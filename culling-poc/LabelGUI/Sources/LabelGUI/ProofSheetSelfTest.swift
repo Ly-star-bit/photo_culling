@@ -43,6 +43,9 @@ enum ProofSheetSelfTest {
         numberedNoteChecks()
         dashAndRangeChecks()
         edgeNameChecks()
+        numberNoiseChecks()
+        strayNameChecks()
+        sheetChoiceChecks()
         zoomChecks()
         faceCropChecks()
     }
@@ -265,6 +268,190 @@ enum ProofSheetSelfTest {
         check(r.ids == odd && r.notes == ["后空格 ": "调亮一点", "点结尾.": "放大头像"] && r.unknown.isEmpty,
               "页面上点 4 张（名字首尾带空格 / 句点）、两张写备注，复制再导入：4 张都认、备注都在",
               copied.debugDescription + " → " + detail(r))
+    }
+
+    // MARK: 长得像编号的数字（优化分析第二轮 1：列表序号、张数、时间日期、文件名后的 (1) 被当成确认表编号多选）
+
+    private static func numberNoiseChecks() {
+        let all = items()
+        func resolve(_ text: String, pool: [BatchItem]? = nil) -> ClientReply.Resolution {
+            ClientReply.resolve(text, items: pool ?? all, sheets: [bigSheet])
+        }
+        func photos(_ numbers: [Int]) -> [String] { numbers.map { String(format: "DSCF72%02d", $0) } }
+        func detail(_ r: ClientReply.Resolution) -> String {
+            "认出 \(r.ids.joined(separator: " ")) · 备注 \(r.notes) · 没认出 \(r.unknown) · 序号 \(r.skippedMarkers)"
+                + " · 张数时间 \(r.skippedNumbers) · 括号 \(r.skippedSuffixes)"
+        }
+        func expect(_ text: String, _ numbers: [Int], notes: [Int: String] = [:], _ name: String) {
+            let r = resolve(text)
+            let want = Dictionary(uniqueKeysWithValues: notes.map { (String(format: "DSCF72%02d", $0.key), $0.value) })
+            check(r.ids == photos(numbers) && r.notes == want, "\(name)：\(text.debugDescription)", detail(r))
+        }
+
+        // 列表序号。
+        expect("1、DSCF7212\n2、DSCF7214", [12, 14], "顿号序号连着两行")
+        expect("1. DSCF7212\n2. DSCF7214\n3. DSCF7220", [12, 14, 20], "点号序号")
+        expect("1.DSCF7212\n2.DSCF7214", [12, 14], "点号紧贴着")
+        expect("1）DSCF7212\n2）DSCF7214", [12, 14], "全角括号序号")
+        expect("（1）DSCF7212\n（2）DSCF7214", [12, 14], "带括号的序号")
+        expect("(1) 7212", [12], "一条也认得出是序号（「(1)」不会用来列编号）")
+        expect("① DSCF7212 ② DSCF7214", [12, 14], "圈数字")
+        expect("1\u{FE0F}\u{20E3} DSCF7212\n2\u{FE0F}\u{20E3} DSCF7214", [12, 14], "表情键帽数字")
+        expect("1：DSCF7212\n2：DSCF7214", [12, 14], "冒号序号")
+        expect("1，7212\n2，7214", [12, 14], "逗号序号后面是文件号")
+        expect("1 DSCF7212\n2 DSCF7214", [12, 14], "空格序号")
+        expect("1-DSCF7212\n2-DSCF7214", [12, 14], "短横序号")
+        expect("第1张：DSCF7212\n第2张：DSCF7214", [12, 14], "「第N张：」当标题")
+        expect("图1 DSCF7212\n图2 DSCF7214", [12, 14], "「图N」当标题")
+        expect("3、DSCF7212\n4、DSCF7214", [12, 14], "接着上一条消息从 3 数起")
+        expect("1、DSCF7212 2、DSCF7214", [12, 14], "一行里接着列")
+        expect("1、DSCF7212 瘦脸\n\n2、DSCF7214 黑白", [12, 14], notes: [12: "瘦脸", 14: "黑白"], "序号带备注、中间空行")
+        expect("1、DSCF7212 备注：去路人\n2、DSCF7214", [12, 14], notes: [12: "去路人"], "序号带「备注：」")
+        expect("1、12\n2、35\n3、38", [12, 35, 38], "序号后面是表上编号、从 1 数起")
+        // 张数。
+        expect("总共 2 张：DSCF7212、DSCF7214", [12, 14], "「总共 2 张」")
+        expect("DSCF7212 DSCF7214 一共2张", [12, 14], "「一共2张」")
+        expect("DSCF7212\n1张", [12], "单独一行「1张」")
+        expect("一共 12 张", [], "只报张数：一张不选")
+        expect("要5张：12、35", [12, 35], "「要5张」后面才是编号")
+        expect("12、35，2张", [12, 35], "逗号后面的数正好是张数")
+        expect("12、35这2张", [12, 35], "「这2张」")
+        expect("DSCF7212、2张", [12], "文件名后面的「2张」")
+        expect("加2张：DSCF7212 DSCF7214", [12, 14], "「加2张」")
+        expect("DSCF7212 洗6寸", [12], notes: [12: "洗6寸"], "冲印尺寸")
+        expect("DSCF7212 1张", [12], "文件名后面只有张数：不当备注、不认表上第 1 张")
+        expect("DSCF7212 洗3张", [12], notes: [12: "洗3张"], "带着话的张数留在备注里")
+        // 时间日期。
+        expect("周六 3 点来取\nDSCF7212", [12], "「周六 3 点」")
+        expect("12月24日前给我 DSCF7212", [12], "「12月24日」")
+        expect("12月24号要，DSCF7212", [12], "「12月24号」不当 24 号照片")
+        expect("下午3点半来拿\nDSCF7212", [12], "「下午3点半」")
+        expect("3:30见\nDSCF7212", [12], "「3:30」")
+        expect("12/24 要\nDSCF7212", [12], "「12/24」")
+        expect("2026-12-24\nDSCF7212", [12], "带年份的日期")
+        expect("24号前能发吗\nDSCF7212", [12], "「24号前」")
+        expect("3天内能好吗\nDSCF7212", [12], "「3天内」")
+        expect("DSCF7212 下午3点前发我", [12], notes: [12: "下午3点前发我"], "时间在备注里原样留着")
+        expect("12 下午3点前发", [12], notes: [12: "下午3点前发"], "编号开头、后面只有时间：还是这张的备注")
+        expect("7212 -1档", [12], notes: [12: "-1档"], "「-1档」照旧是备注")
+        // 文件名后面的 (1)。
+        expect("DSCF7212 (1)", [12], "「名字 (1)」")
+        expect("DSCF7212（1）", [12], "全角「（1）」")
+        expect("DSCF7212(1).jpg", [12], "「名字(1).jpg」")
+        expect("7212(1)", [12], "文件号后面的 (1)")
+        expect("DSCF7212(1).jpg 去路人", [12], notes: [12: "去路人"], "带 (1) 的名字后面写备注")
+        // 合法写法不动。
+        expect("12、35 都要", [12, 35], "编号照旧")
+        expect("1、3、5", [1, 3, 5], "编号照旧")
+        expect("1、3、5\n2、4、6", [1, 3, 5, 2, 4, 6], "两行编号不当序号（后面是好几个数）")
+        expect("12、35\n13、40", [12, 35, 13, 40], "不从 1 数起的两行编号不当序号")
+        expect("12 还有 35", [12, 35], "编号照旧")
+        expect("12备注：去路人", [12], notes: [12: "去路人"], "编号带备注照旧")
+        expect("第2至4张", [2, 3, 4], "「第2至4张」是编号")
+        expect("第2、3张", [2, 3], "「第2、3张」是编号")
+        check(resolve("12、35张都要").ids == photos([12, 35]), "编号后面带一个「张」：两张都认", detail(resolve("12、35张都要")))
+        expect("12号、35号", [12, 35], "「12号」是编号")
+        expect("1 2 3", [1, 2, 3], "空格分开的编号")
+        expect("12 点亮眼睛", [12], notes: [12: "点亮眼睛"], "「点亮」不是钟点")
+        expect("12 日系一点", [12], notes: [12: "日系一点"], "「日系」不是日期")
+        expect("3 天空换蓝", [3], notes: [3: "天空换蓝"], "「天空」不是天数")
+        expect("12 月亮P大点", [12], notes: [12: "月亮P大点"], "「月亮」不是月份")
+        expect("12 个人瘦一点", [12], notes: [12: "个人瘦一点"], "「个人」前面有空格：不是人数")
+        expect("12 点痣去掉", [12], notes: [12: "点痣去掉"], "「点痣」不是钟点")
+        expect("12 寸头修整齐", [12], notes: [12: "寸头修整齐"], "「寸头」不是尺寸")
+        expect("12/35", [12, 35], "斜杠分开的两个编号（不像日期）")
+        expect("DSCF7212 *2", [12], notes: [12: "*2"], "「*2」是要两份：不认表上第 2 张、留在备注里")
+        let edits = resolve("1，修 2 处\n2，修 1 处")
+        check(edits.ids == photos([1, 2]) && edits.skippedMarkers.isEmpty, "编号带要求连着两行（数字在要求里）：不当序号", detail(edits))
+        check(resolve("第12张、35张").ids == photos([12, 35]), "「第12张、35张」两张都认", detail(resolve("第12张、35张")))
+        check(resolve("12号、35张").ids == photos([12, 35]), "「12号、35张」两张都认", detail(resolve("12号、35张")))
+        check(resolve("12 还有 35张").ids == photos([12, 35]), "「12 还有 35张」两张都认", detail(resolve("12 还有 35张")))
+
+        // 名字里真带 (1) 的文件：认它自己，不当副本号。
+        for twin in ["DSCF7212(1)", "DSCF7212 (1)"] {
+            let r = resolve("\(twin).jpg、DSCF7214", pool: all + [item(twin)])
+            check(r.ids == [twin, "DSCF7214"] && r.skippedSuffixes.isEmpty, "这一场真有「\(twin)」：认它自己", detail(r))
+        }
+
+        // 预览：文件名和编号混着认时，编号那几张逐个列出、标橙；抹掉的也列出来、标橙。
+        let mixed = resolve("1、DSCF7212\n2、DSCF7214\n还有 3 和 35\n总共 4 张")
+        let lines = ClientReply.summary(mixed, existing: [])
+        let listed = lines.first { $0.hasPrefix(ClientReply.sheetNumbersPrefix) } ?? ""
+        let skipped = lines.first { $0.hasPrefix(ClientReply.skippedPrefix) } ?? ""
+        check(mixed.ids == photos([12, 14, 3, 35]) && listed.contains("2 张") && listed.contains("3 → DSCF7203")
+              && listed.contains("35 → DSCF7235") && !listed.contains("DSCF7212") && ClientReply.warns(listed),
+              "有文件名时按编号认的逐个列出、标橙", lines.joined(separator: " / "))
+        check(skipped.contains("列表序号 1、2") && skipped.contains("「总共 4 张」") && ClientReply.warns(skipped),
+              "没当编号的列出来、标橙", lines.joined(separator: " / "))
+        let numbersOnly = ClientReply.summary(resolve("12、35"), existing: [])
+        check(!numbersOnly.contains(where: ClientReply.warns), "只回编号的：没有要看一眼的行", numbersOnly.joined(separator: " / "))
+        // 确认表复制格式后面跟一句张数：不进「没认出」。
+        let copied = resolve("\(ProofSheetPage.header) \(bigSheet.id)\nDSCF7212\n一共 1 张\n")
+        check(copied.ids == photos([12]) && copied.unknown.isEmpty, "确认表回复后面的「一共 1 张」不算没认出", detail(copied))
+    }
+
+    // MARK: 打错的、不在本场的第二个文件名（优化分析第二轮 2：变成前一张的备注，漏选还写进精修要求.csv）
+
+    private static func strayNameChecks() {
+        let all = items()
+        func detail(_ r: ClientReply.Resolution) -> String {
+            "认出 \(r.ids.joined(separator: " ")) · 备注 \(r.notes) · 没认出 \(r.unknown)"
+        }
+        func expect(_ text: String, ids: [String], notes: [String: String] = [:], unknown: [String], _ name: String) {
+            let r = ClientReply.resolve(text, items: all, sheets: [bigSheet])
+            check(r.ids == ids && r.notes == notes && r.unknown == unknown, "\(name)：\(text.debugDescription)", detail(r))
+        }
+        let a = "DSCF7212"
+        expect("DSCF7212、DSCF7241", ids: [a], unknown: ["DSCF7241"], "不在本场的第二个名字进没认出")
+        expect("DSCF7212 DSCF7241", ids: [a], unknown: ["DSCF7241"], "空格分开也一样")
+        expect("DSCF7212，dscf724l", ids: [a], unknown: ["dscf724l"], "打错一位")
+        expect("DSCF7212和DSCF7241", ids: [a], unknown: ["DSCF7241"], "「和」连着")
+        expect("7212、7241", ids: [a], unknown: ["7241"], "文件号打错")
+        expect("DSCF7212.jpg、7214.jpg", ids: [a, "DSCF7214"], unknown: [], "「7214.jpg」按文件号认，不当备注")
+        expect("DSCF7212.jpg、9999.jpg", ids: [a], unknown: ["9999.jpg"], "不在本场的「9999.jpg」")
+        expect("DSCF7212、DSCF7207(1).jpg", ids: [a, "DSCF7207"], unknown: [], "「名字(1).jpg」认得出就认")
+        expect("DSCF7212、DSCF9999(1).jpg", ids: [a], unknown: ["DSCF9999(1).jpg"], "带 (1) 又不在本场：整个进没认出")
+        expect("DSCF7212 瘦脸，DSCF7241", ids: [a], notes: [a: "瘦脸"], unknown: ["DSCF7241"], "前一张的备注照收")
+        expect("DSCF7212 瘦脸 DSCF7241", ids: [a], notes: [a: "瘦脸"], unknown: ["DSCF7241"], "只空一格也不并进备注")
+        expect("DSCF7212 瘦脸、7241", ids: [a], notes: [a: "瘦脸"], unknown: ["7241"], "备注后面跟打错的文件号")
+        expect("DSCF7212 去路人，DSCF7241 黑白", ids: [a], notes: [a: "去路人"], unknown: ["DSCF7241 黑白"],
+               "打错那张后面的要求跟着它一起列出来")
+        expect("12 去路人，DSCF7241", ids: [a], notes: [a: "去路人"], unknown: ["DSCF7241"], "编号开头那张的备注也照收")
+        expect("DSCF7212 色调照DSCF9999那样", ids: [a], notes: [a: "色调照DSCF9999那样"],
+               unknown: ["DSCF9999（备注里提到的，没当要选的）"], "拿来比的名字：备注原样，另提一句")
+        expect("DSCF7212 ISO3200 噪点去一下", ids: [a], notes: [a: "ISO3200 噪点去一下"], unknown: [], "ISO3200 不是文件名")
+        expect("DSCF7212 修到2000像素", ids: [a], notes: [a: "修到2000像素"], unknown: [], "「2000像素」不是文件号")
+        for note in ["发朋友圈的，1080就行", "要2000万像素的原图", "编号2041的那个人去掉", "右下角的2024字样去掉", "把车牌 A12345 打码", "像素拉到4000"] {
+            expect("DSCF7212 \(note)", ids: [a], notes: [a: note], unknown: [], "要求里的数字不是文件号")
+        }
+        expect("DSCF7212 瘦脸，9999 黑白", ids: [a], notes: [a: "瘦脸"], unknown: ["9999 黑白"], "单列的不在本场的号")
+    }
+
+    // MARK: 发过两张确认表时按哪张认（优化分析第二轮 12）
+
+    private static func sheetChoiceChecks() {
+        let all = items()
+        let first = sheet(quota: nil)          // #3 = DSCF7209
+        let sheets = [first, bigSheet]          // 最后一张 #3 = DSCF7203
+        let latest = ClientReply.resolve("3", items: all, sheets: sheets)
+        let lines = ClientReply.summary(latest, existing: [])
+        let warning = lines.first { $0.hasPrefix(ClientReply.manySheetsPrefix) } ?? ""
+        check(latest.ids == ["DSCF7203"] && warning.contains("最后一张") && warning.contains(bigSheet.title)
+              && ClientReply.warns(warning), "两张确认表、没带表号：按最后一张认，预览标橙说清是哪张", lines.joined(separator: " / "))
+        let other = ClientReply.resolve("3", items: all, sheets: sheets, sheetID: first.id)
+        let switched = ClientReply.summary(other, existing: [])
+        check(other.ids == ["DSCF7209"] && other.sheetChosen
+              && switched.contains { $0.hasPrefix(ClientReply.manySheetsPrefix) && $0.contains(first.title) },
+              "换一张表认", "认出 \(other.ids) · " + switched.joined(separator: " / "))
+        let headed = ClientReply.resolve("\(ProofSheetPage.header) \(bigSheet.id)\n3", items: all, sheets: sheets,
+                                         sheetID: first.id)
+        check(headed.ids == ["DSCF7203"] && !ClientReply.summary(headed, existing: []).contains { $0.hasPrefix(ClientReply.manySheetsPrefix) },
+              "带表号的回复以表号为准，不提这一句", "\(headed.ids)")
+        for (pool, text, name) in [([bigSheet], "3", "只发过一张"), ([bigSheet, bigSheet], "3", "两张内容一样"),
+                                   (sheets, "DSCF7207", "没用到编号")] {
+            let r = ClientReply.resolve(text, items: all, sheets: pool)
+            check(ClientReply.manySheetsLine(r) == nil, "\(name)：不提按哪张认", ClientReply.summary(r, existing: []).joined(separator: " / "))
+        }
     }
 
     // MARK: 编号开头的修图要求（优化分析 NR2：「12 去路人」「12 备注：去路人」以前备注丢了）

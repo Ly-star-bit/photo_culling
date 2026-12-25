@@ -120,6 +120,11 @@ def synth_session(label, n):
         shutil.copy(q["raw_path"], os.path.join(sdir, "previews", q["id"] + ".jpg"))
     ids = {q["id"] for q in rows}
     json.dump({"photo_dir": photos, "photos": rows}, open(os.path.join(sdir, "manifest.json"), "w"), ensure_ascii=False)
+    # 写 XMP 前会核对文件还是不是分析过的那一个：大小、修改时间记成合成图自己的（fixture 里是真照片的）。
+    stamps = {q["id"]: os.stat(q["raw_path"]) for q in rows}
+    for r in l1["results"]:
+        if r["id"] in ids:
+            r.update(src_size=stamps[r["id"]].st_size, src_mtime=stamps[r["id"]].st_mtime)
     json.dump(dict(l1, results=[r for r in l1["results"] if r["id"] in ids]),
               open(os.path.join(sdir, "layer1_results.json"), "w"), ensure_ascii=False)
     return photos, data, [q["id"] for q in rows]

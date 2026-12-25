@@ -22,7 +22,181 @@ enum DeliveryDecodeSelfTest {
     static func run(_ dir: URL, check: Check) {
         upright(check: check)
         callSites(dir, check: check)
+        cameraColor(dir, check: check)
         concurrency(check: check)
+    }
+
+    // MARK: - 相机直出的 Adobe RGB
+
+    private static func cameraColor(_ dir: URL, check: Check) {
+        let fm = FileManager.default
+        defer { try? fm.removeItem(at: dir) }
+        guard let base = texturedJPEG(width: 1600, height: 1200),
+              (try? fm.createDirectory(at: dir, withIntermediateDirectories: true)) != nil else {
+            check(false, "相机色彩：造不出样张 / 建不了目录", dir.path)
+            return
+        }
+        func write(_ name: String, _ data: Data?) -> URL? {
+            let url = dir.appendingPathComponent(name)
+            guard let data, (try? data.write(to: url)) != nil else { return nil }
+            return url
+        }
+        guard let adobe = write("adobe.jpg", cameraJPEG(base, colorSpace: 0xFFFF, interop: "R03")),
+              let big = write("adobe-mm.jpg", cameraJPEG(base, colorSpace: 0xFFFF, interop: "R03", bigEndian: true)),
+              let srgb = write("srgb.jpg", cameraJPEG(base, colorSpace: 1, interop: "R98")),
+              let bare = write("bare.jpg", cameraJPEG(base, colorSpace: 0xFFFF, interop: nil)),
+              let profiled = write("icc.jpg", cameraJPEG(base, colorSpace: 0xFFFF, interop: "R03", stripICC: false)) else {
+            check(false, "相机色彩：写不出样张", dir.path)
+            return
+        }
+        func assumed(_ url: URL) -> Bool {
+            CGImageSourceCreateWithURL(url as CFURL, nil).map { CameraColor.assumed(url: url, source: $0) != nil } ?? false
+        }
+        check(assumed(adobe) && assumed(big), "相机色彩：没嵌 ICC、0xFFFF + R03 认作 Adobe RGB（大小端都行）", "")
+        check(!assumed(srgb) && !assumed(bare) && !assumed(profiled),
+              "相机色彩：sRGB 的、没有 R03 的、嵌了 ICC 的都照旧",
+              "srgb=\(assumed(srgb)) 没有R03=\(assumed(bare)) 带ICC=\(assumed(profiled))")
+        check(CameraColor.interopIndex(Data([0x49, 0x49, 42, 0, 0xFF, 0xFF, 0xFF, 0x7F])) == nil
+              && CameraColor.interopIndex(Data([1, 2, 3])) == nil && CameraColor.interopIndex(Data()) == nil,
+              "相机色彩：坏的 EXIF 读成「没有」、不崩", "")
+
+        // 共用解码的各个入口：Adobe 那张带 Adobe RGB 标签，像素和 ImageIO 解的一样；sRGB 那张原样。
+        let adobeName = CGColorSpace.adobeRGB1998 as String
+        func cg(_ image: NSImage?) -> CGImage? { image?.cgImage(forProposedRect: nil, context: nil, hints: nil) }
+        let sites: [(String, (URL) -> CGImage?)] = [
+            ("看片大图 ThumbCache.decode", { cg(ThumbCache.decode(path: $0.path, maxPixel: 800)) }),
+            ("1:1 FullResCache.load", { FullResCache.cache.removeObject(forKey: $0.path as NSString)
+                                        return cg(FullResCache.load(path: $0.path)) }),
+            ("拼图 CollageImages.decode", { CollageImages.decode(path: $0.path, maxPixel: 800) }),
+            ("MCP LiveImages.thumbnail", { LiveImages.thumbnail($0.path, maxEdge: 800) }),
+            ("水印 decodeUpright", { url in
+                CGImageSourceCreateWithURL(url as CFURL, nil)
+                    .flatMap { WatermarkEngine.decodeUpright($0, url: url, maxPixel: 800)?.image }
+            }),
+        ]
+        var wrong: [String] = []
+        for (label, decode) in sites {
+            let a = decode(adobe)?.colorSpace?.name as String?
+            let b = decode(srgb)?.colorSpace?.name as String?
+            if a != adobeName { wrong.append("\(label)：Adobe 那张是 \(a ?? "解不出")") }
+            if b == adobeName || b == nil { wrong.append("\(label)：sRGB 那张是 \(b ?? "解不出")") }
+        }
+        check(wrong.isEmpty, "相机色彩：拼图、水印、看片、MCP 的解码都认得出", wrong.joined(separator: "；"))
+
+        // 分析：量指标的图不动（判决不变），写预览的那张认过色彩，预览里的像素真转换过。
+        guard let loaded = ImageLoader.load(adobe), let plain = ImageLoader.load(srgb) else {
+            check(false, "相机色彩：ImageLoader.load 解不出", "")
+            return
+        }
+        let raw = CGImageSourceCreateWithURL(adobe as CFURL, nil).flatMap {
+            UprightDecode.transformed($0, maxPixel: ImageLoader.analysisMaxPixel)
+        }
+        check(raw.map { sameImage($0, loaded.image) } ?? false,
+              "相机色彩：分析量指标用的图和 ImageIO 解的一字节不差（判决不变）", "")
+        check((loaded.display.colorSpace?.name as String?) == adobeName && plain.display === plain.image,
+              "相机色彩：写预览用的那张认成 Adobe RGB，sRGB 的照片就是分析图本身", "")
+        let previews = (adobe: dir.appendingPathComponent("p-adobe.jpg"), raw: dir.appendingPathComponent("p-raw.jpg"))
+        guard ImageLoader.savePreview(loaded.display, to: previews.adobe),
+              ImageLoader.savePreview(loaded.image, to: previews.raw) else {
+            check(false, "相机色彩：预览写不出来", "")
+            return
+        }
+        let converted = meanRGB(previews.adobe), untouched = meanRGB(previews.raw)
+        let distance = zip(converted, untouched).map { abs($0 - $1) }.max() ?? 0
+        check(distance >= 1.5, "相机色彩：Adobe 照片的预览转进了 sRGB（和不认色彩的那份颜色不一样）",
+              String(format: "平均色差 %.1f", distance))
+
+        // 旧版本分析过的场次（预览是按 sRGB 做的、layer1 里没有 preview_color）：重新分析时数值照旧复用，只重做预览。
+        let shoot = dir.appendingPathComponent("shoot"), session = dir.appendingPathComponent("session")
+        try? fm.createDirectory(at: shoot, withIntermediateDirectories: true)
+        try? fm.createDirectory(at: session, withIntermediateDirectories: true)
+        try? fm.copyItem(at: adobe, to: shoot.appendingPathComponent("DSCF0001.JPG"))
+        let preview = session.appendingPathComponent("previews/DSCF0001.jpg")
+        let layer1URL = session.appendingPathComponent("layer1_results.json")
+        func rows() -> [[String: Any]] {
+            let json = (try? Data(contentsOf: layer1URL)).flatMap { try? JSONSerialization.jsonObject(with: $0) }
+            return ((json as? [String: Any])?["results"] as? [[String: Any]]) ?? []
+        }
+        guard (try? AnalysisEngine.analyzeFolder(shoot, dataDir: session) { _ in }) != nil,
+              var row = rows().first, let right = try? Data(contentsOf: preview),
+              let data = try? Data(contentsOf: layer1URL),
+              var json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            check(false, "相机色彩：样张分析不了", "")
+            return
+        }
+        let marked = row["preview_color"] as? Bool == true
+        row.removeValue(forKey: "preview_color")
+        json["results"] = [row]
+        try? (try? JSONSerialization.data(withJSONObject: json))?.write(to: layer1URL)
+        try? fm.removeItem(at: preview)
+        try? fm.copyItem(at: previews.raw, to: preview)
+        let again = try? AnalysisEngine.analyzeFolder(shoot, dataDir: session) { _ in }
+        let sharpness = rows().first?["sharpness"] as? Double
+        check(marked && again?.reused == 1 && again?.analyzed == 0 && (try? Data(contentsOf: preview)) == right
+              && sharpness == row["sharpness"] as? Double && rows().first?["preview_color"] as? Bool == true,
+              "相机色彩：旧场次重新分析只把 Adobe 照片的预览重做成对的颜色，数值原样复用",
+              "复用 \(again?.reused ?? -1) 分析 \(again?.analyzed ?? -1)")
+    }
+
+    /// 一张图画进 16×16 的 sRGB 画布后各通道的平均值。
+    private static func meanRGB(_ url: URL) -> [Double] {
+        guard let source = CGImageSourceCreateWithURL(url as CFURL, nil),
+              let image = CGImageSourceCreateImageAtIndex(source, 0, nil),
+              let ctx = CGContext(data: nil, width: 16, height: 16, bitsPerComponent: 8, bytesPerRow: 64,
+                                  space: CGColorSpace(name: CGColorSpace.sRGB)!,
+                                  bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue) else { return [] }
+        ctx.draw(image, in: CGRect(x: 0, y: 0, width: 16, height: 16))
+        guard let data = ctx.data else { return [] }
+        let bytes = data.bindMemory(to: UInt8.self, capacity: 16 * 16 * 4)
+        return (0..<3).map { channel in
+            Double((0..<256).reduce(0) { $0 + Int(bytes[$1 * 4 + channel]) }) / 256
+        }
+    }
+
+    /// 相机写的样子：去掉原来的 EXIF（`stripICC` 时连 ICC 一起），换上只带 ColorSpace 和互通索引的手写 APP1。
+    private static func cameraJPEG(_ jpeg: Data, colorSpace: UInt16, interop: String?, bigEndian: Bool = false,
+                                   stripICC: Bool = true) -> Data? {
+        var bytes = [UInt8](jpeg)
+        guard bytes.count > 4, bytes[0] == 0xFF, bytes[1] == 0xD8 else { return nil }
+        var kept: [UInt8] = []
+        var i = 2
+        var sawICC = false
+        while i + 4 <= bytes.count, bytes[i] == 0xFF, bytes[i + 1] != 0xDA {
+            let length = Int(bytes[i + 2]) << 8 | Int(bytes[i + 3])
+            guard i + 2 + length <= bytes.count else { return nil }
+            let marker = bytes[i + 1]
+            let segment = bytes[i..<i + 2 + length]
+            if marker == 0xE2 { sawICC = true }
+            if !(marker == 0xE1 || (stripICC && marker == 0xE2)) { kept += segment }
+            i += 2 + length
+        }
+        // 要带 ICC、原图又没有：塞一段假的 ICC 头就够（认的时候只看有没有这一段）。
+        if !stripICC, !sawICC {
+            let payload = Array("ICC_PROFILE\0".utf8) + [1, 1]
+            kept += [0xFF, 0xE2, 0, UInt8(payload.count + 2)] + payload
+        }
+        func word(_ v: Int, _ n: Int) -> [UInt8] {
+            let little = (0..<n).map { UInt8(truncatingIfNeeded: v >> (8 * $0)) }
+            return bigEndian ? little.reversed() : little
+        }
+        func entry(_ tag: Int, _ type: Int, _ count: Int, _ value: [UInt8]) -> [UInt8] {
+            word(tag, 2) + word(type, 2) + word(count, 4) + value + [UInt8](repeating: 0, count: 4 - value.count)
+        }
+        var tiff: [UInt8] = Array((bigEndian ? "MM" : "II").utf8) + word(42, 2) + word(8, 4)
+        let exifAt = 8 + 2 + 12 + 4
+        tiff += word(1, 2) + entry(0x8769, 4, 1, word(exifAt, 4)) + word(0, 4)
+        let exifCount = interop == nil ? 1 : 2
+        let interopAt = exifAt + 2 + 12 * exifCount + 4
+        tiff += word(exifCount, 2) + entry(0xA001, 3, 1, word(Int(colorSpace), 2))
+        if interop != nil { tiff += entry(0xA005, 4, 1, word(interopAt, 4)) }
+        tiff += word(0, 4)
+        if let interop {
+            tiff += word(1, 2) + entry(0x0001, 2, 4, Array(interop.utf8) + [0]) + word(0, 4)
+        }
+        let payload = Array("Exif\0\0".utf8) + tiff
+        let app1: [UInt8] = [0xFF, 0xE1, UInt8((payload.count + 2) >> 8), UInt8((payload.count + 2) & 0xFF)] + payload
+        bytes = [0xFF, 0xD8] + app1 + kept + bytes[i...]
+        return Data(bytes)
     }
 
     // MARK: - 转正解码的调用点
@@ -181,7 +355,7 @@ enum DeliveryDecodeSelfTest {
                 for maxPixel in tiers + offTiers {
                     let label = "方向 \(orientation)（\(names[orientation])）@\(maxPixel)"
                     guard let old = UprightDecode.transformed(source, maxPixel: maxPixel),
-                          let new = UprightDecode.thumbnail(source, maxPixel: maxPixel) else {
+                          let new = UprightDecode.pixels(source, maxPixel: maxPixel) else {
                         mismatched.append(label + " 解不出")
                         continue
                     }
@@ -210,7 +384,7 @@ enum DeliveryDecodeSelfTest {
                   let data = encode(image, type: type, orientation: 6),
                   let source = CGImageSourceCreateWithData(data as CFData, nil),
                   let old = UprightDecode.transformed(source, maxPixel: 20000),
-                  let new = UprightDecode.thumbnail(source, maxPixel: 20000) else {
+                  let new = UprightDecode.pixels(source, maxPixel: 20000) else {
                 check(false, "转正解码：\(label) 造不出 / 解不出", "")
                 continue
             }

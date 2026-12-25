@@ -1098,6 +1098,18 @@ struct CollageExportPanel: View {
                         .help("默认 = 照片文件夹里的「拼图导出」（分析时自动跳过）")
                 }
                 .font(.caption)
+                if let legacy = store.legacyExportHint {
+                    HStack(spacing: 6) {
+                        Text("以前导到 \(legacy.path)（现在按场次分开记）")
+                            .font(.caption2)
+                            .foregroundStyle(AppPalette.secondary)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                            .help(legacy.path)
+                        Button("改用") { store.chooseOutputFolder(legacy) }
+                            .font(.caption)
+                    }
+                }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
             .padding(4)

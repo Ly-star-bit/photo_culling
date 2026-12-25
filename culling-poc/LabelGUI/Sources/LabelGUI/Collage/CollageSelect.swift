@@ -28,6 +28,8 @@ enum CollageBridge {
         var manual: Set<String> = []
         /// 客户选中（批量页导入的客户选择）：托盘格标紫心、相册编排无条件保留。
         var clientPicks: Set<String> = []
+        /// 分析之后换过原图的照片现在多大（SourceRefresh）。
+        var sizes: [String: CGSize] = [:]
 
         init() {}
 
@@ -36,6 +38,7 @@ enum CollageBridge {
             takeRank = batch.takeRank
             manual = Set(batch.items.lazy.map(\.id).filter { batch.isManual($0) })
             clientPicks = batch.clientPicks
+            sizes = SourceRefresh.sizes(in: batch.sessionDir)
         }
     }
 
@@ -45,6 +48,9 @@ enum CollageBridge {
         var ref = CollagePhotoRef(id: item.id, path: item.decodePath, previewPath: item.previewPath,
                                   width: size.width, height: size.height)
         refresh(&ref, from: item, facts: facts)
+        // 刚读的文件头最新。
+        ref.width = size.width
+        ref.height = size.height
         return ref
     }
 
@@ -79,6 +85,11 @@ enum CollageBridge {
         ref.eyesOpen = item.dynamicEyeClosed.map { !$0 }
         ref.exif = item.exif
         ref.body = item.body.isEmpty ? nil : item.body
+        // 分析之后换过原图的（SourceRefresh）：尺寸按现在的文件，不然裁过的照片会按旧比例画、拉变形。
+        if let size = facts.sizes[item.id] {
+            ref.width = Int(size.width)
+            ref.height = Int(size.height)
+        }
     }
 
     static func verdict(_ v: Verdict) -> CollageVerdict {
@@ -150,6 +161,16 @@ enum CollageVision {
     /// DSC_0001 时，按 id 记会把上一场的路人框、相似度套到这一场的同名照片上。
     static func cacheKey(_ photo: CollagePhotoRef) -> String {
         "\(photo.path)|\(photo.width)x\(photo.height)"
+    }
+
+    /// 这几个文件换过内容（修图存回）：按路径记的路人信息、画面特征作废。
+    static func forget(_ paths: [String]) {
+        let prefixes = paths.map { $0 + "|" }
+        func gone(_ key: String) -> Bool { prefixes.contains { key.hasPrefix($0) } }
+        lock.lock()
+        defer { lock.unlock() }
+        hintCache = hintCache.filter { !gone($0.key) }
+        printCache = printCache.filter { !gone($0.key) }
     }
 
     static func hints(for photo: CollagePhotoRef) -> CollageCrop.Hints {

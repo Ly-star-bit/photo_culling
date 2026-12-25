@@ -246,7 +246,7 @@ enum CollageMasks {
                     people: people.filter(CollageCrop.isValidBox))
     }
 
-    /// 测试用：把内存里的全清掉（磁盘的不动）。
+    /// 把内存里的全清掉（磁盘的不动）：测试、原图换过内容时。
     static func purgeMemory() {
         lock.lock()
         memory.removeAllObjects()

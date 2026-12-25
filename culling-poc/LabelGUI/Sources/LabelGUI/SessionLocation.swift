@@ -133,7 +133,7 @@ enum SessionLocation {
             for i in list.indices {
                 var changed = false
                 var hasPath = false
-                for key in ["raw_path", "decode_path"] {
+                for key in ["raw_path", "decode_path", "broken_jpg_path"] {
                     guard let path = list[i][key] as? String else { continue }
                     hasPath = true
                     guard let target = moved(path) else { continue }
@@ -148,6 +148,11 @@ enum SessionLocation {
             }
         }
         rebaseRows(&photos)
+        // 移进废纸篓、这次不在的那些记着的样子（photos_gone）也换；不算进上面「对得上几条」里。
+        let counted = (rows, unmatched)
+        var gone = JSONRows.objects(json[ImageLoader.PreviousIDs.goneKey])
+        if gone != nil { rebaseRows(&gone!) }
+        (rows, unmatched) = counted
         // 这一次没分析成、只记了 id 的那一份（PhotoIDMemory.swift 的 idOnlyKey：取消时没轮到的、解码失败的）也换：
         // 下次分析 PreviousIDs 按 photo_dir 和现在的根目录算相对路径，旧位置的绝对路径对不上，沿用下来的 id 又会变。
         var idOnly = JSONRows.objects(json[ImageLoader.PreviousIDs.idOnlyKey])
@@ -159,6 +164,7 @@ enum SessionLocation {
         json["photo_dir"] = new
         json["photos"] = photos
         if let idOnly { json[ImageLoader.PreviousIDs.idOnlyKey] = idOnly }
+        if let gone { json[ImageLoader.PreviousIDs.goneKey] = gone }
         guard let out = try? JSONSerialization.data(withJSONObject: json, options: [.prettyPrinted, .sortedKeys]) else {
             return (nil, true)
         }
@@ -262,6 +268,55 @@ enum SessionLocation {
         }
         guard !evidence.isEmpty else { return nil }
         return evidence.contains(true)
+    }
+
+    /// 写 XMP、移废片之前逐张核对用的：分析时记下的每张照片的样子（layer1 的大小 / 修改时间、manifest 的拍摄时间），
+    /// 和盘上现在的文件比。读两份 JSON、可能要读文件头，只在后台线程上用。
+    struct AnalyzedFiles {
+        private var layer1: [String: [String: Any]] = [:]
+        private var captureTimes: [String: String] = [:]
+
+        init(sessionDir: URL) {
+            func rows(_ name: String, _ key: String) -> [[String: Any]] {
+                guard let data = try? Data(contentsOf: sessionDir.appendingPathComponent(name)),
+                      let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return [] }
+                return JSONRows.objects(json[key]) ?? []
+            }
+            for row in rows("layer1_results.json", "results") {
+                if let id = row["id"] as? String { layer1[id] = row }
+            }
+            for row in rows("manifest.json", "photos") {
+                if let id = row["id"] as? String, let time = row["capture_time"] as? String { captureTimes[id] = time }
+            }
+        }
+
+        /// 这张的几个文件里有没有同一个路径上换成了别的东西的（sameFile 说不是同一个）。文件不在了的不算
+        /// （移废片记失败、XMP 照旧写，和以前一样）；什么指纹都没记过、分不出的不算。
+        func isReplaced(id: String, rawPath: String, decodePath: String, brokenPath: String?) -> Bool {
+            let row = layer1[id]
+            let shot = captureTimes[id]
+            // 记下的大小、修改时间一点没变就不用读文件头了（几千张的场次绝大多数走这条）。
+            func differs(_ path: String, size: String, mtime: String) -> Bool {
+                let url = URL(fileURLWithPath: path)
+                guard let stamp = ImageLoader.FileStamp.of(url) else { return false }
+                var recorded: [String: Any]?
+                if let bytes = row?[size] as? Int {
+                    let saved = row?[mtime] as? Double
+                    if bytes == stamp.size, let saved, abs(saved - stamp.mtime) < 0.001 { return false }
+                    var out: [String: Any] = ["src_size": bytes]
+                    out["src_mtime"] = saved
+                    recorded = out
+                } else if let saved = row?[mtime] as? Double {
+                    recorded = ["src_mtime": saved]
+                }
+                return SessionLocation.sameFile(stamp, at: url, layer1: recorded, captureTime: shot) == false
+            }
+            if differs(decodePath, size: "src_size", mtime: "src_mtime") { return true }
+            // RAW+JPG 的 RAW（老结果没记它的大小，只能比拍摄时间）。
+            if rawPath != decodePath, differs(rawPath, size: "raw_size", mtime: "raw_mtime") { return true }
+            if let brokenPath, differs(brokenPath, size: "broken_jpg_size", mtime: "broken_jpg_mtime") { return true }
+            return false
+        }
     }
 
     /// 只读文件头拿拍摄时间（和分析时一样的先后：DateTimeOriginal、DateTimeDigitized、TIFF DateTime），写成 manifest 的

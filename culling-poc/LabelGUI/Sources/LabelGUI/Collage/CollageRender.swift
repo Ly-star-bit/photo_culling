@@ -20,10 +20,11 @@ enum CollageImages {
     static func bucket(_ pixels: Int) -> Int { max(256, Int((Double(pixels) / 256).rounded(.up)) * 256) }
 
     static func decode(path: String, maxPixel: Int) -> CGImage? {
-        guard let source = CGImageSourceCreateWithURL(URL(fileURLWithPath: path) as CFURL, nil) else { return nil }
+        let url = URL(fileURLWithPath: path)
+        guard let source = CGImageSourceCreateWithURL(url as CFURL, nil) else { return nil }
         // 按 EXIF 转正（UprightDecode：和 ImageIO 带变换逐字节一样）。竖拍只有要整幅 / 正好 1/2 1/4 1/8 时走 vImage；
         // 相册格子常落的 4096 / 5000 这些要重采样的尺寸照旧 ImageIO。
-        return UprightDecode.thumbnail(source, maxPixel: max(16, maxPixel))
+        return UprightDecode.thumbnail(source, url: url, maxPixel: max(16, maxPixel))
     }
 
     /// 预览用：需要的不超过 1024 就解预览文件，否则解原图；都进缓存。
@@ -187,6 +188,8 @@ enum CollageRender {
         var rotation = 0
         /// 带正文时：正文是 "bars"（灰条）/ "filler"（占位字）/ "text"；没有正文 = nil。
         var body: String? = nil
+        /// 正文缩到最小还排不完、后面的字印不出来（只看用户自己的字；灰条、占位字不算）。
+        var truncated = false
         /// 要求在人后的字块：遮挡量和决定（CollageCover）；别的 = nil。
         var occlusion: OcclusionRecord? = nil
 
@@ -876,6 +879,8 @@ enum CollageRender {
                                       decided: CollageCover.Resolution? = nil) -> TextRecord {
         let owner = ownerName(path) + (index > 0 ? ".\(index)" : "")
         var record = textRecord(owner: owner, kind: "overlay", rect: p.rect, text: p.text, short: p.short, vars: vars)
+        record.truncated = record.body == "text"
+            && CollageTypeset.bodyOverflows(p.text, in: p.rect, short: p.short, vars: vars, fitted: true)
         record.layer = overlay.layer.rawValue
         if let block {
             record.layer = block.layer.rawValue
@@ -908,7 +913,11 @@ enum CollageRender {
         let area = safe > 0 ? insetFromTrim(rect, trim: trim, by: safe) : rect
         let laid = CollageTypeset.prepared(text, in: area, short: canvas.shortSide, vars: vars)
         let block = CollageTypeset.blockRect(laid.text, in: area, short: laid.short, vars: vars)
-        return textRecord(owner: ownerName(path), kind: "cell", rect: block, text: laid.text, short: laid.short, vars: vars)
+        var record = textRecord(owner: ownerName(path), kind: "cell", rect: block, text: laid.text, short: laid.short,
+                                vars: vars)
+        record.truncated = record.body == "text"
+            && CollageTypeset.bodyOverflows(text, in: area, short: canvas.shortSide, vars: vars)
+        return record
     }
 
     /// 文字图层：在图层局部坐标里排（和 CollageItems.draw 一样），字块四个角再转到成品坐标。
@@ -929,6 +938,8 @@ enum CollageRender {
         var record = textRecord(owner: "item\(index)", kind: "item", rect: bounds, text: laid.text, short: short,
                                 vars: vars)
         record.corners = corners
+        record.truncated = record.body == "text"
+            && CollageTypeset.bodyOverflows(text, in: local, short: canvas.shortSide, vars: vars)
         return record
     }
 
@@ -1481,7 +1492,7 @@ enum CollageRender {
     }
 
     /// 贴着成品边（或离得比安全区还近）的那几条边往里收到安全区。
-    private static func insetFromTrim(_ rect: CGRect, trim: CGRect, by safe: CGFloat) -> CGRect {
+    static func insetFromTrim(_ rect: CGRect, trim: CGRect, by safe: CGFloat) -> CGRect {
         let minX = max(rect.minX, trim.minX + safe)
         let minY = max(rect.minY, trim.minY + safe)
         let maxX = min(rect.maxX, trim.maxX - safe)

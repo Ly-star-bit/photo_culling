@@ -11,6 +11,9 @@ import UniformTypeIdentifiers
 ///   - DNG / JPG 写完提醒 LR 不读旁边的 .xmp。
 ///   - 废片移到废纸篓默认跳过拼图页、印样帧（放不下的也算）、存好的方案里用到的，只在托盘里的照常移
 ///     （和 app 同一个 AppModel.make 接线；只算要移哪些，不真的往废纸篓里放）。
+///   - 分析以后同一个路径换了别的照片：移废片逐张核对、对不上的不动并点名，原地改过大小的照移；重新分析以后内存里的
+///     旧改判也拿掉（不会被下一次存盘写回去）。RAW+JPG 里 JPG 坏了：按 RAW 判废的连坏 JPG 一起移；老版本按坏 JPG
+///     判的不移。移废片用假的「废纸篓」（BatchStore.trashMover），不碰真的。
 ///   - 高 ISO RAW 复制：子文件夹里同名的另存 -2（大小不同、大小相同都不互相顶掉），只复制 RAW，重跑不重复，
 ///     旧版中断留下的半截文件不删、点名；同一块 APFS 盘上是克隆（APFS 的内容 id 和原片一样）；克隆不了的流式复制，
 ///     开工前查剩余空间（不够就一个都不复制、已经复制好的不算），复制到一半盘满了就停、点名没复制的。
@@ -41,6 +44,8 @@ enum FileSafetySelfTest {
         collageGuard(root.appendingPathComponent("collage"))
         highISO(root.appendingPathComponent("iso"))
         highISOSpace(root.appendingPathComponent("iso-space"))
+        replacedFiles(root.appendingPathComponent("replaced"))
+        replacedThenReanalyzed(root.appendingPathComponent("reanalyze"))
         try? FileManager.default.removeItem(at: root)
         print(failures == 0 ? "文件安全自检：全部通过" : "文件安全自检：\(failures) 条失败")
         exit(failures == 0 ? 0 : 1)
@@ -112,6 +117,125 @@ enum FileSafetySelfTest {
                 try? data.write(to: session.appendingPathComponent(name))
             }
         }
+    }
+
+    /// 带 EXIF 拍摄时间的一张小 JPEG（`width` 不同 = 大小不同）。
+    static func datedJPEG(_ url: URL, time: String, width: Int = 48) {
+        let data = NSMutableData()
+        guard let ctx = CGContext(data: nil, width: width, height: 32, bitsPerComponent: 8, bytesPerRow: 0,
+                                  space: CGColorSpaceCreateDeviceRGB(),
+                                  bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue) else { return }
+        for x in 0..<width {
+            ctx.setFillColor(CGColor(red: Double(x % 7) / 7, green: Double(x % 5) / 5, blue: 0.4, alpha: 1))
+            ctx.fill(CGRect(x: x, y: 0, width: 1, height: 32))
+        }
+        guard let image = ctx.makeImage(),
+              let dest = CGImageDestinationCreateWithData(data, UTType.jpeg.identifier as CFString, 1, nil) else { return }
+        let exif: [CFString: Any] = [kCGImagePropertyExifDateTimeOriginal: time]
+        CGImageDestinationAddImage(dest, image, [kCGImagePropertyExifDictionary: exif] as CFDictionary)
+        guard CGImageDestinationFinalize(dest) else { return }
+        try? (data as Data).write(to: url)
+    }
+
+    /// 分析以后换了文件 / JPG 坏了：移废片动哪些（手写 manifest / layer1，带上分析时记的大小、时间）。
+    private static func replacedFiles(_ dir: URL) {
+        print("== 移废片前逐张核对")
+        let fm = FileManager.default
+        let bin = dir.appendingPathComponent("假废纸篓")
+        let shoot = dir.appendingPathComponent("拍摄")
+        try? fm.createDirectory(at: bin, withIntermediateDirectories: true)
+        try? fm.createDirectory(at: shoot, withIntermediateDirectories: true)
+        func file(_ name: String) -> URL { shoot.appendingPathComponent(name) }
+        datedJPEG(file("A.JPG"), time: "2026:03:21 10:00:00")
+        datedJPEG(file("B.JPG"), time: "2026:03:21 10:01:00")
+        try? Data(String(repeating: "R", count: 500).utf8).write(to: file("P.DNG"))
+        try? Data().write(to: file("P.JPG"))                              // RAW 配的 JPG 是空的，按 RAW 判的
+        try? Data(String(repeating: "Q", count: 500).utf8).write(to: file("Q.RAF"))
+        datedJPEG(file("Q.JPG"), time: "2026:03:21 10:03:00")             // 老版本按坏 JPG 判的
+
+        var manifest: [[String: Any]] = []
+        var layer1: [[String: Any]] = []
+        let rows: [(id: String, raw: String, decode: String, broken: String?, time: String)] = [
+            ("A", "A.JPG", "A.JPG", nil, "2026-03-21T10:00:00"), ("B", "B.JPG", "B.JPG", nil, "2026-03-21T10:01:00"),
+            ("P", "P.DNG", "P.DNG", "P.JPG", "2026-03-21T10:02:00"), ("Q", "Q.RAF", "Q.JPG", nil, "2026-03-21T10:03:00"),
+        ]
+        for (i, row) in rows.enumerated() {
+            var m: [String: Any] = ["id": row.id, "raw_path": file(row.raw).path, "decode_path": file(row.decode).path,
+                                    "preview_path": "previews/\(row.id).jpg", "capture_time": row.time,
+                                    "camera": "X-T50", "body_serial": "", "exif": ["iso": 400]]
+            var l: [String: Any] = ["id": row.id, "sharpness": 90.0, "burst_group": i + 1, "face_found": false,
+                                    "face_count": 0, "highlight_clip_pct": 0.0, "shadow_clip_pct": 0.0,
+                                    "frame_luma": 128, "frame_luma_p99": 220, "file_corrupt": row.id == "Q"]
+            if let stamp = ImageLoader.FileStamp.of(file(row.decode)) {
+                l["src_size"] = stamp.size
+                l["src_mtime"] = stamp.mtime
+            }
+            if let broken = row.broken, let stamp = ImageLoader.FileStamp.of(file(broken)) {
+                m["broken_jpg_path"] = file(broken).path
+                l["broken_jpg_size"] = stamp.size
+                l["broken_jpg_mtime"] = stamp.mtime
+            }
+            manifest.append(m)
+            layer1.append(l)
+        }
+        let session = appDataDir.appendingPathComponent("sessions/" + BatchStore.sessionKey(for: shoot))
+        try? fm.createDirectory(at: session, withIntermediateDirectories: true)
+        for (name, json) in [("manifest.json", ["photo_dir": shoot.path, "photos": manifest] as [String: Any]),
+                             ("layer1_results.json", ["analysis_version": 4, "engine": "native", "results": layer1])] {
+            try? JSONSerialization.data(withJSONObject: json).write(to: session.appendingPathComponent(name))
+        }
+        let store = BatchStore(dataDir: appDataDir, pythonRoot: appConfig.resolvedPythonRoot(dataDir: appDataDir))
+        store.trashMover = { url in
+            try FileManager.default.moveItem(at: url, to: bin.appendingPathComponent(url.lastPathComponent))
+        }
+        store.switchSession(to: shoot)
+        for id in ["A", "B", "P"] { store.setOverride(id, .reject) }
+        check(store.items.first { $0.id == "Q" }?.verdict == .reject, "老版本按坏 JPG 判的那张在网格里是废片")
+
+        // 分析以后：A 换成了另一张同名的（时间、大小都不同），B 原地存回（大小变、时间不变）。
+        datedJPEG(file("A.JPG"), time: "2026:04:02 09:00:00", width: 200)
+        datedJPEG(file("B.JPG"), time: "2026:03:21 10:01:00", width: 300)
+        store.trashRejects()
+        wait(store)
+        func inBin(_ name: String) -> Bool { fm.fileExists(atPath: bin.appendingPathComponent(name).path) }
+        func there(_ name: String) -> Bool { fm.fileExists(atPath: file(name).path) }
+        let note = store.lastError ?? ""
+        check(there("A.JPG") && !inBin("A.JPG") && store.items.contains { $0.id == "A" },
+              "换过的那张没移，还在网格里", note)
+        check(note.contains("和分析时不是同一个文件") && note.contains("A"), "状态栏点名换过的那张", note)
+        check(inBin("B.JPG"), "原地存回过（大小变、拍摄时间没变）的照移", note)
+        check(inBin("P.DNG") && inBin("P.JPG"), "按 RAW 判废的：RAW 和坏掉的 JPG 一起移", note)
+        check(there("Q.RAF") && there("Q.JPG") && note.contains("RAW 还没看过"), "老版本按坏 JPG 判的不移、说清楚", note)
+        let after = (try? Data(contentsOf: session.appendingPathComponent("manifest.json")))
+            .flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }
+        let gone = (after?["photos_gone"] as? [[String: Any]] ?? []).compactMap { $0["id"] as? String }.sorted()
+        check(gone == ["B", "P"], "移走的记进 photos_gone（下次同名的新照片核对得出来）", "\(gone)")
+    }
+
+    /// 界面那一路：改过判以后同一个路径换了照片，重新分析——内存里的旧改判也得拿掉，不然下一次存盘又写回去。
+    private static func replacedThenReanalyzed(_ dir: URL) {
+        print("== 换了照片以后重新分析（界面）")
+        let fm = FileManager.default
+        try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
+        datedJPEG(dir.appendingPathComponent("A.JPG"), time: "2026:03:21 10:00:00")
+        datedJPEG(dir.appendingPathComponent("B.JPG"), time: "2026:03:21 10:05:00")
+        let store = BatchStore(dataDir: appDataDir, pythonRoot: appConfig.resolvedPythonRoot(dataDir: appDataDir))
+        store.switchSession(to: dir)
+        store.runAnalysis()
+        wait(store)
+        store.setOverride("A", .pick)
+        store.setOverride("B", .pick)
+        datedJPEG(dir.appendingPathComponent("A.JPG"), time: "2026:04:02 09:00:00", width: 200)
+        store.runAnalysis()
+        wait(store)
+        check(store.overrides["A"] == nil && store.overrides["B"] == .pick, "内存里：换掉的 A 没有旧改判，B 的还在",
+              "\(store.overrides)")
+        store.setOverride("B", .usable)
+        let url = store.sessionDir.appendingPathComponent("overrides.json")
+        let saved = (try? Data(contentsOf: url)).flatMap { try? JSONDecoder().decode([String: String].self, from: $0) } ?? [:]
+        check(saved["A"] == nil && saved["B"] != nil, "再存一次盘上也没有 A 的旧改判", "\(saved)")
+        check(store.dataNotice?.contains("换过的新照片") == true && store.dataNotice?.contains("replaced-") == true,
+              "提示里说了几张、旧记录备份在哪", store.dataNotice ?? "nil")
     }
 
     /// 48×32 的一张纯色 JPEG。

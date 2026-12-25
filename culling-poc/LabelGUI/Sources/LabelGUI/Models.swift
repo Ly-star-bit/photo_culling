@@ -42,9 +42,12 @@ struct Photo: Codable, Identifiable {
     /// 机身序列号。nil = 这一版之前分析的（没读过，打开时补）；"" = 读过、没有。
     var bodySerial: String?
     let exif: ExifMeta?
+    /// RAW 配对的 JPG / HEIF 坏了、这张是从 RAW 解的：坏的那个文件在哪（移废片时它跟着这张走）。
+    var brokenJpgPath: String? = nil
 
     enum CodingKeys: String, CodingKey {
         case id, camera, exif
+        case brokenJpgPath = "broken_jpg_path"
         case bodySerial = "body_serial"
         case rawPath = "raw_path"
         case decodePath = "decode_path"
@@ -88,6 +91,8 @@ struct Manifest: Codable {
     /// photos 里按 Photo 解不开的那几行（一个字段类型不对、缺 id / raw_path / preview_path）：只丢这一行（EC-03）。
     /// 它们也是照片：没进网格的计数（BatchStore.unparsedNames）、认旧键（BatchStore.manifestRows）都算上。不写回文件。
     var undecodableRows: [IDOnlyRow] = []
+    /// 上一次分析没读进来的子文件夹（读不了的、链接进来的）。解不开只当没有。
+    var skippedFolders: [ImageLoader.SkippedFolder]? = nil
 
     /// photos_without_results 的一行：每个字段解不开就当没有（和以前按字典读、`as? String` 一样宽）。
     struct IDOnlyRow: Codable {
@@ -113,6 +118,7 @@ struct Manifest: Codable {
         case photoDir = "photo_dir"
         case photos
         case photosWithoutResults = "photos_without_results"
+        case skippedFolders = "skipped_folders"
     }
 
     init(from decoder: Decoder) throws {
@@ -122,6 +128,7 @@ struct Manifest: Codable {
         photos = rows.compactMap(\.value)
         undecodableRows = rows.compactMap { $0.value == nil ? ($0.fallback ?? IDOnlyRow()) : nil }
         photosWithoutResults = try? c.decodeIfPresent([IDOnlyRow].self, forKey: .photosWithoutResults)
+        skippedFolders = try? c.decodeIfPresent([ImageLoader.SkippedFolder].self, forKey: .skippedFolders)
     }
 
     /// manifest.json 的 photos 里按 Photo 解得开的那些 id（和 BatchStore 打开场次同一个解码器）。分析引擎复用旧结果前先过它：

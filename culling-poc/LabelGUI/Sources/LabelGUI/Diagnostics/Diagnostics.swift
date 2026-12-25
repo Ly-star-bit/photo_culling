@@ -228,6 +228,7 @@ struct HelpMenuItems: View {
 
     var body: some View {
         Button("这一版新增") { onWhatsNew() }
+        UpdateMenuItems(center: UpdateCenter.shared)
         Button("快捷键一览") { openWindow(id: ShortcutsWindow.id) }
         Button("使用说明（网页）") {
             guard !AppRuntime.headless else { return }

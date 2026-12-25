@@ -16,8 +16,23 @@ extension ImageLoader {
         /// 旧 id → 上一次分析时解码那个文件的大小 + 修改时间（layer1 的 src_size / src_mtime）：改名认回 id 的第三遍用（EC-02）。
         /// 只有上一次分析成了的（manifest 的 photos 里有、layer1 记了大小的）才有；老结果没记 src_size 的不认（只凭修改时间太弱）。
         private var fingerprints: [String: FileStamp] = [:]
+        /// 旧 id → 分析时那张照片的样子：同一个 id 上换了别的照片靠它认（replaced）。
+        private(set) var shots: [String: Shot] = [:]
+        /// 旧 id → 那一行的 raw_path、decode_path（要记进 photos_gone 时用）。
+        private var paths: [String: (raw: String, decode: String)] = [:]
 
         var isEmpty: Bool { byFile.isEmpty }
+
+        /// 分析时解码那个文件：相对拍摄根目录的路径、大小、EXIF 拍摄时间（manifest 的 capture_time 写法）。
+        struct Shot: Equatable {
+            let rel: String?
+            let size: Int
+            let captureTime: String
+        }
+
+        /// manifest.json 里又一列：以前列过、后来不在文件夹里了、但这一场还记着它的改判 / 客户选中等的照片。以后同名的新文件
+        /// 认走这个 id 时（隔了一批才轮到同一个编号）照样能核对是不是同一张。
+        static let goneKey = "photos_gone"
 
         init() {}
 
@@ -34,8 +49,9 @@ extension ImageLoader {
         init(manifest: [String: Any]?, layer1: [String: Any]? = nil, photoDir: URL) {
             let analyzed = JSONRows.objects(manifest?["photos"]) ?? []
             let idOnly = JSONRows.objects(manifest?[Self.idOnlyKey]) ?? []
+            let gone = JSONRows.objects(manifest?[Self.goneKey]) ?? []
             let rows = analyzed + idOnly
-            guard !rows.isEmpty else { return }
+            guard !rows.isEmpty || !gone.isEmpty else { return }
             let analyzedIDs = Set(analyzed.compactMap { $0["id"] as? String })
             for r in JSONRows.objects(layer1?["results"]) ?? [] {
                 guard let id = r["id"] as? String, analyzedIDs.contains(id),
@@ -47,6 +63,15 @@ extension ImageLoader {
             if let old = manifest?["photo_dir"] as? String, !old.isEmpty { roots.append(old) }
             roots.append(photoDir.path)
             let relativizer = PathRelativizer(roots: roots)
+            // photos 的大小在 layer1（上面的指纹），photos_without_results、photos_gone 自己带着；先记下的算。
+            for row in rows + gone {
+                guard let id = row["id"] as? String, !id.isEmpty, shots[id] == nil,
+                      let time = row["capture_time"] as? String,
+                      let decode = (row["decode_path"] as? String) ?? (row["raw_path"] as? String),
+                      let size = fingerprints[id]?.size ?? (row["src_size"] as? Int), size > 0 else { continue }
+                shots[id] = Shot(rel: relativizer.relative(decode), size: size, captureTime: time)
+                paths[id] = ((row["raw_path"] as? String) ?? decode, decode)
+            }
             for row in rows {
                 guard let id = row["id"] as? String, !id.isEmpty else { continue }
                 for field in ["raw_path", "decode_path"] {
@@ -55,6 +80,44 @@ extension ImageLoader {
                     if byFile[rel] == nil { byFile[rel] = id }
                     byKey[PathRelativizer.dropExtension(rel), default: []].insert(id)
                 }
+            }
+        }
+
+        /// 拍摄时间**和**大小都和分析时不一样，才算换成了别的照片。只是大小变了（修图软件原地存回、往 JPEG 里写星级）
+        /// 还是同一张；现在读不到拍摄时间的沿用旧记录。
+        static func isReplaced(_ shot: Shot, size: Int, captureTime: String?) -> Bool {
+            // 「0000:00:00」、一串空格这种占位的日期当读不到（有的修图软件存回时这么写）。
+            guard size != shot.size, let captureTime, captureTime.hasPrefix("19") || captureTime.hasPrefix("20")
+            else { return false }
+            return captureTime != shot.captureTime
+        }
+
+        /// 同一个 id 上换了别的照片的那些（固定的工作文件夹反复用、相机编号归零）：它们的改判、客户选中、备注不能沿用。
+        /// 只给大小变了的读文件头。
+        func replaced(_ photos: [PhotoFile], root: URL) -> Set<String> {
+            guard !shots.isEmpty else { return [] }
+            let relativizer = PathRelativizer(roots: [root.path])
+            var out = Set<String>()
+            for file in photos {
+                guard let shot = shots[file.stem] else { continue }
+                // 上一次解码的那个文件还在这一张里就比它；不在了（JPG 删了、换了格式）比现在解码用的那个。
+                let url = [file.decodeURL, file.primaryURL].first { shot.rel != nil && relativizer.relative($0.path) == shot.rel }
+                    ?? file.decodeURL
+                guard let stamp = FileStamp.of(url), stamp.size != shot.size else { continue }
+                // 这个文件头读不出来（0 字节的 JPG）就看同一张的 RAW。
+                let time = SessionLocation.exifCaptureTime(url) ?? SessionLocation.exifCaptureTime(file.primaryURL)
+                if Self.isReplaced(shot, size: stamp.size, captureTime: time) { out.insert(file.stem) }
+            }
+            return out
+        }
+
+        /// 这一次 manifest 要带着的 photos_gone：以前记过样子、这一次文件夹里没有（`current`）、而这一场还记着它
+        /// 什么（`recorded`）的那几张。
+        func goneRows(current: Set<String>, recorded: Set<String>) -> [[String: Any]] {
+            shots.keys.filter { !current.contains($0) && recorded.contains($0) }.sorted().compactMap { id in
+                guard let shot = shots[id], let path = paths[id] else { return nil }
+                return ["id": id, "raw_path": path.raw, "decode_path": path.decode,
+                        "src_size": shot.size, "capture_time": shot.captureTime]
             }
         }
 

@@ -37,6 +37,8 @@ struct CollageCanvasBadge: Equatable {
     var bystander = false
     /// 印刷画布上放大超过上限的倍数（没超就是 nil）。
     var upscale: Double?
+    /// 这一格的正文放不下（缩到最小还排不完）。
+    var textOverflow = false
 
-    var isEmpty: Bool { !locked && !cutsFace && !bystander && upscale == nil }
+    var isEmpty: Bool { !locked && !cutsFace && !bystander && upscale == nil && !textOverflow }
 }

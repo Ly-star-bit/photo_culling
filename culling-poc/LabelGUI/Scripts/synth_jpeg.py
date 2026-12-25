@@ -115,7 +115,7 @@ def pixel_size(path):
 
 # ---------------------------------------------------------------- EXIF APP1（小端 TIFF）
 
-SHORT, LONG, ASCII, RATIONAL, BYTE = 3, 4, 2, 5, 1
+SHORT, LONG, ASCII, RATIONAL, BYTE, UNDEFINED = 3, 4, 2, 5, 1, 7
 
 
 def _ascii(s):
@@ -146,8 +146,10 @@ def _ifd(entries, start):
     return head + struct.pack("<I", 0) + extra
 
 
-def exif_app1(orientation=None, datetime_original=None, subsec=None, make=None, model=None, gps=None):
-    """手写的 EXIF APP1 段（FF E1 …）。gps = (lat, lon) 十进制度（北纬 / 东经为正）。"""
+def exif_app1(orientation=None, datetime_original=None, subsec=None, make=None, model=None, gps=None,
+              color_space=None, interop=None):
+    """手写的 EXIF APP1 段（FF E1 …）。gps = (lat, lon) 十进制度（北纬 / 东经为正）。
+    color_space = EXIF ColorSpace（1 = sRGB，0xFFFF = 未校准）；interop = 互通索引（"R98" / "R03"）。"""
     ifd0 = {}
     if make:
         ifd0[0x010F] = _ascii(make)
@@ -160,6 +162,8 @@ def exif_app1(orientation=None, datetime_original=None, subsec=None, make=None, 
         exif[0x9003] = _ascii(datetime_original)
     if subsec:
         exif[0x9291] = _ascii(subsec)
+    if color_space is not None:
+        exif[0xA001] = (SHORT, 1, struct.pack("<H", color_space))
     gps_ifd = {}
     if gps:
         lat, lon = gps
@@ -176,6 +180,8 @@ def exif_app1(orientation=None, datetime_original=None, subsec=None, make=None, 
         gps_ifd[0x0003] = _ascii("E" if lon >= 0 else "W")
         gps_ifd[0x0004] = _rationals(dms(lon))
     # 指针先占位（LONG 放得下，IFD0 的长度不变），算出子 IFD 的位置再填真值。
+    if interop:
+        exif[0xA005] = (LONG, 1, struct.pack("<I", 0))
     if exif:
         ifd0[0x8769] = (LONG, 1, struct.pack("<I", 0))
     if gps_ifd:
@@ -185,13 +191,20 @@ def exif_app1(orientation=None, datetime_original=None, subsec=None, make=None, 
     exif_at = pos
     exif_bytes = _ifd(exif, exif_at) if exif else b""
     pos += len(exif_bytes)
+    interop_bytes = b""
+    if interop:
+        interop_ifd = {0x0001: _ascii(interop), 0x0002: (UNDEFINED, 4, b"0100")}
+        exif[0xA005] = (LONG, 1, struct.pack("<I", pos))
+        exif_bytes = _ifd(exif, exif_at)
+        interop_bytes = _ifd(interop_ifd, pos)
+        pos += len(interop_bytes)
     gps_at = pos
     gps_bytes = _ifd(gps_ifd, gps_at) if gps_ifd else b""
     if exif:
         ifd0[0x8769] = (LONG, 1, struct.pack("<I", exif_at))
     if gps_ifd:
         ifd0[0x8825] = (LONG, 1, struct.pack("<I", gps_at))
-    tiff = b"II*\0" + struct.pack("<I", 8) + _ifd(ifd0, 8) + exif_bytes + gps_bytes
+    tiff = b"II*\0" + struct.pack("<I", 8) + _ifd(ifd0, 8) + exif_bytes + interop_bytes + gps_bytes
     payload = b"Exif\0\0" + tiff
     return b"\xFF\xE1" + struct.pack(">H", len(payload) + 2) + payload
 
@@ -211,6 +224,13 @@ def segments(data):
         segs.append((marker, data[i:i + 2 + length]))
         i += 2 + length
     return segs, b""
+
+
+def without_icc(data):
+    """去掉 JPEG 里嵌的 ICC（APP2 ICC_PROFILE 段）。"""
+    segs, rest = segments(data)
+    return b"\xFF\xD8" + b"".join(seg for marker, seg in segs
+                                  if not (marker == 0xE2 and seg[4:16] == b"ICC_PROFILE\0")) + rest
 
 
 def with_exif(data, **kw):

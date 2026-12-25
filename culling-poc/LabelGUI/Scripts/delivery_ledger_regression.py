@@ -1,12 +1,13 @@
 #!/usr/bin/env python3
 """交付对照回归：导出 JPG / 精华 Top N / 水印页写出去的文件名记进这一场的 exports.json，
 「导入客户选择」按交付文件名（01_DSCF7208、DSCF7207_wm、20260321_002）认回原片，认不准的照实列出来、不猜。
+导出 JPG 撞上本场上次导出的照片时放进里面的新文件夹（和精华一样，旧的一个不动），账本记的是新文件夹。
 
 用法: python3 -I delivery_ledger_regression.py <LabelGUI 可执行文件> [工作目录]
 照片是 sips 合成的小 JPEG（不用真照片），分析结果用 Fixtures/photot-session（前 8 张）。每次调用都带临时数据目录、
 LABELGUI_NO_GUI=1、测试自己的 socket 根目录和 MCP 输出目录；工作目录不给就用临时目录，跑完删掉。
 """
-import json, os, random, shutil, struct, subprocess, sys, tempfile
+import json, os, random, re, shutil, struct, subprocess, sys, tempfile
 
 BIN = os.path.abspath(sys.argv[1])
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -158,18 +159,50 @@ hl_dir = hl.get("folder", "")
 check(os.path.dirname(os.path.realpath(hl_dir)) == os.path.realpath(out_hl) and only_jpgs(hl_dir),
       f"folder 是新建的 TopN_… 子文件夹、里面只有 JPG（{os.path.basename(hl_dir)}）")
 
-print("D. 自定义模板 {日期}_{序号:3}，同一个文件夹再导一次（另存 -2）")
+def listing(folder):
+    """文件夹里直接放着的：{文件名: 内容}，子文件夹记成 None。"""
+    out = {}
+    for n in os.listdir(folder) if os.path.isdir(folder) else []:
+        p = os.path.join(folder, n)
+        out[n] = None if os.path.isdir(p) else open(p, "rb").read()
+    return out
+
+
+def subfolder_of(record, folder):
+    """这次记的文件夹是不是 `folder` 里面新建的那一层（张数_日期_时间，重名加 -2）。"""
+    f = record.get("folder", "")
+    return (os.path.realpath(os.path.dirname(f)) == os.path.realpath(folder)
+            and re.fullmatch(r"\d+张_\d{4}-\d\d-\d\d_\d{4}(-\d+)?", os.path.basename(f)) is not None)
+
+
+print("D. 自定义模板 {日期}_{序号:3}，同一个文件夹再导一次：放进里面的新文件夹，旧的不动、不另存 -2")
 out_seq = os.path.join(WORK, "out-seq")
 run(DATA, "--export-jpeg", SHOOT, "--dest", out_seq, "--scope", "picks", "--name", "{日期}_{序号:3}", "--size", "long:200")
+before = listing(out_seq)
 r = run(DATA, "--export-jpeg", SHOOT, "--dest", out_seq, "--scope", "picks", "--name", "{日期}_{序号:3}", "--size", "long:200")
 recs = ledger(LEDGER)
 seq, seq2 = (recs[-2], recs[-1]) if len(recs) >= 4 else ({"files": []}, {"files": []})
 check(r.returncode == 0 and len(recs) == 4, f"第 3、4 次（{len(recs)}）")
 check([f["file"] for f in seq["files"]] == [f"{DAY[f['id']]}_{i + 1:03d}.jpg" for i, f in enumerate(seq["files"])],
       f"第一次：{[f['file'] for f in seq['files']]}")
-check([f["file"] for f in seq2["files"]] == [f"{DAY[f['id']]}_{i + 1:03d}-2.jpg" for i, f in enumerate(seq2["files"])]
-      and [f["id"] for f in seq2["files"]] == [f["id"] for f in seq["files"]],
-      f"第二次照实记 -2：{[f['file'] for f in seq2['files']]}")
+check(subfolder_of(seq2, out_seq) and [f["file"] for f in seq2["files"]] == [f["file"] for f in seq["files"]],
+      f"第二次进了新文件夹、名字不带 -2：{os.path.basename(seq2.get('folder', ''))} {[f['file'] for f in seq2['files']]}")
+after = listing(out_seq)
+check({n: b for n, b in after.items() if b is not None} == before and len(after) == len(before) + 1,
+      f"上次导的一个字节没动、顶层只多一个文件夹（{sorted(set(after) - set(before))}）")
+check("另放一个新文件夹" in r.stdout and seq2.get("folder") and f"在访达中显示: {seq2['folder']}" in r.stdout,
+      "完成时说清放到哪了、在访达里选中的是新文件夹")
+out_foreign = os.path.join(WORK, "out-foreign")
+os.makedirs(out_foreign)
+first_name = seq["files"][0]["file"]
+open(os.path.join(out_foreign, first_name), "wb").write(b"retouched")
+r = run(DATA, "--export-jpeg", SHOOT, "--dest", out_foreign, "--scope", "picks", "--name", "{日期}_{序号:3}", "--size", "long:200")
+other_rec = ledger(LEDGER)[-1]
+check(r.returncode == 0 and os.path.realpath(other_rec["folder"]) == os.path.realpath(out_foreign)
+      and other_rec["files"][0]["file"] == first_name[:-4] + "-2.jpg"
+      and open(os.path.join(out_foreign, first_name), "rb").read() == b"retouched",
+      f"不是本场导出的同名文件：照旧直接写、另存 -2、不盖（{other_rec['files'][0]['file']}）")
+json.dump(recs, open(LEDGER, "w"))      # 后面各段按 4 次往下数
 
 print("E. 水印页批量导出（{原名}_wm）；拍摄文件夹外面同名的照片不记")
 out_wm = os.path.join(WORK, "out-wm")
@@ -215,7 +248,7 @@ check(miss == [rest[2] + "-修.jpg", "99_DSCF0000.jpg"], f"改过名的、没导
 s1, s2 = seq["files"][1], seq2["files"][0]
 got, miss = client_import(DATA, s1["file"] + "\n" + s2["file"][:-4] + "\n")
 check(got == [s1["id"], s2["id"]] and s1["id"] != s2["id"] and miss == [],
-      f"自定义模板名（含另存的 -2）：{s1['file']} → {got[:1]}，{s2['file'][:-4]} → {got[1:]}")
+      f"自定义模板名（两个文件夹里各有一份、同一张 = 不算重名）：{s1['file']} → {got[:1]}，{s2['file'][:-4]} → {got[1:]}")
 
 print("G. 纯数字的交付名（{序号:3}）：带扩展名按文件名认；不带扩展名和确认表编号指的不是同一张 = 不猜")
 out_num = os.path.join(WORK, "out-num")
@@ -327,17 +360,17 @@ if clash:
     check(got == [] and miss == [f"{t}（交付文件名还是原片名？）", f"{t}.jpg（交付文件名还是原片名？）"],
           f"「{t}」「{t}.jpg」：原片 {t} 和交付名 {t}.jpg（是 {clash['id']}）各指一张 → 都不猜（认出 {got} · 没认出 {miss}）")
 
-print("J. {序号} 不补零、同一个文件夹再导一次另存的 1-2.jpg：客户回「1-2」，有确认表时和表上第 1 到 2 张对不上 = 不猜")
+print("J. {序号} 不补零、文件夹里已经有别的 1.jpg 另存的 1-2.jpg：客户回「1-2」，有确认表时和表上第 1 到 2 张对不上 = 不猜")
 DATA3, LEDGER3 = make_data("data3")
 out_plain = os.path.join(WORK, "out-plain")
-for _ in range(2):
-    r = run(DATA3, "--export-jpeg", SHOOT, "--dest", out_plain, "--scope", "picks+usable", "--name", "{序号}",
-            "--size", "long:200")
+os.makedirs(out_plain)
+open(os.path.join(out_plain, "1.jpg"), "wb").write(b"someone else's")
+r = run(DATA3, "--export-jpeg", SHOOT, "--dest", out_plain, "--scope", "picks+usable", "--name", "{序号}", "--size", "long:200")
 recs = ledger(LEDGER3)
-again = recs[-1]["files"] if len(recs) == 2 else []
+again = recs[-1]["files"] if len(recs) == 1 else []
 x = again[0]["id"] if again else "-"
 check(r.returncode == 0 and bool(again) and again[0]["file"] == "1-2.jpg",
-      f"第二次另存成 1-2.jpg → {x}（{[f['file'] for f in again[:3]]}）")
+      f"另存成 1-2.jpg → {x}（{[f['file'] for f in again[:3]]}）")
 got, miss = client_import(DATA3, "1-2\n")
 check(got == [x] and miss == [], f"没有确认表：「1-2」就是交付文件名 1-2.jpg（认出 {got} · 没认出 {miss}）")
 sa, sb, sc = [i for i in IDS if i != x][:3]
@@ -347,6 +380,66 @@ got, miss = client_import(DATA3, "1-2\n1 - 2\n1-2.jpg\n2-3\n")
 check(got == [x, sb, sc], f"「1-2.jpg」带扩展名按交付名，「2-3」是表上第 2 到 3 张（认出 {got}）")
 check(miss == ["1-2（交付文件名还是编号？）"],
       f"「1-2」「1 - 2」：交付名是 {x}、表上第 1 到 2 张是 {sa} {sb} → 不猜（没认出 {miss}）")
+
+print("K. 默认的「导出JPG/」再导一次：新文件夹，上次的（含后来淘汰的）留在原处；勾覆盖原地换；几套一起导；账本丢了")
+DATA4, LEDGER4 = make_data("data4")
+default = os.path.join(SHOOT, "导出JPG")
+shutil.rmtree(default, ignore_errors=True)
+
+
+def export(*extra, dest=default):
+    r = run(DATA4, "--export-jpeg", SHOOT, "--dest", dest, "--size", "long:200", *extra)
+    recs = ledger(LEDGER4)
+    return r, (recs[-1] if recs else {"files": [], "folder": ""})
+
+
+r, first = export()
+total = len(first["files"])
+kept = listing(default)
+check(r.returncode == 0 and os.path.realpath(first["folder"]) == os.path.realpath(default) and len(kept) == total >= 3
+      and "新文件夹" not in r.stdout, f"第一次照旧直接写进导出JPG/（{total} 张）")
+r, second = export()
+check(r.returncode == 0 and subfolder_of(second, default) and sorted(os.listdir(second["folder"])) == sorted(kept)
+      and "导出JPG/ 里有上次导出的照片，这次另放一个新文件夹，旧的没动" in r.stdout,
+      f"再导一次：{os.path.basename(second['folder'])}，名字和上次一样、没有 -2")
+r, third = export()
+check(r.returncode == 0 and subfolder_of(third, default) and third["folder"] != second["folder"],
+      f"第三次又是一个新的：{os.path.basename(third['folder'])}")
+chosen = [f["id"] for f in first["files"]][:2]
+r, fewer = export("--ids", ",".join(chosen))
+check(r.returncode == 0 and subfolder_of(fewer, default) and sorted(os.listdir(fewer["folder"])) == sorted(i + ".jpg" for i in chosen)
+      and {n: b for n, b in listing(default).items() if b is not None} == kept,
+      f"淘汰了几张以后再导：新文件夹里只有这次的 2 张，上次的一个没动（{os.path.basename(fewer['folder'])}）")
+got, miss = client_import(DATA4, chosen[0] + ".jpg\n" + chosen[1] + "\n")
+check(got == chosen and miss == [], f"同一个名字在几个文件夹里、指同一张：照认（认出 {got} · 没认出 {miss}）")
+folders = sorted(n for n, b in listing(default).items() if b is None)
+r, over = export("--ids", ",".join(chosen), "--overwrite")
+check(r.returncode == 0 and os.path.realpath(over["folder"]) == os.path.realpath(default)
+      and sorted(n for n, b in listing(default).items() if b is None) == folders
+      and f"上次导出的还有 {total - 2} 张这次没导，仍在 导出JPG/ 里" in r.stdout,
+      f"勾了覆盖：原地换同名的、说一声还有 {total - 2} 张是上次的")
+for name in list(kept):
+    os.remove(os.path.join(default, name))
+r, clean = export()
+check(r.returncode == 0 and os.path.realpath(clean["folder"]) == os.path.realpath(default) and "新文件夹" not in r.stdout,
+      "上次导的已经删掉 / 挪走了：照常直接写进导出JPG/")
+os.remove(LEDGER4)
+r, lost = export()
+check(r.returncode == 0 and subfolder_of(lost, default),
+      f"交付对照没了、默认文件夹里同名的还在：照样另放（{os.path.basename(lost['folder'])}）")
+out_sets = os.path.join(WORK, "out-sets")
+r, _ = export("--sets", "大=long:200,小=long:100", dest=out_sets)
+n_before = len(ledger(LEDGER4))
+big = listing(os.path.join(out_sets, "大"))
+check(r.returncode == 0 and sorted(os.listdir(out_sets)) == ["大", "小"], "几套一起导第一次：每套一个子文件夹")
+r, _ = export("--sets", "大=long:200,小=long:100", dest=out_sets)
+added = ledger(LEDGER4)[n_before:]
+outer = sorted({os.path.dirname(a["folder"]) for a in added})
+check(r.returncode == 0 and len(added) == 2 and len(outer) == 1 and subfolder_of({"folder": outer[0]}, out_sets)
+      and sorted(os.listdir(outer[0])) == ["大", "小"] and listing(os.path.join(out_sets, "大")) == big
+      and "另放一个新文件夹" in r.stdout,
+      f"几套一起导第二次：整个放进一个新文件夹（{os.path.basename(outer[0]) if outer else '-'}），上次的没动")
+shutil.rmtree(default, ignore_errors=True)
 
 if CLEANUP:
     shutil.rmtree(WORK, ignore_errors=True)

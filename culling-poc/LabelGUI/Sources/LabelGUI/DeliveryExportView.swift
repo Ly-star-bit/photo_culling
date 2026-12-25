@@ -286,6 +286,8 @@ struct DeliveryOptionsPreview: View {
     @State var scope: JPEGExportScope = .picksUsable
     /// 导出 JPG 面板的「预设」一节（GP-09；nil = 不画，精华、水印页没有）。
     var presets: JPEGPresetStore?
+    /// 导出 JPG 面板上「导出JPG/ 里有上次导出的」那一句（nil = 没有）。
+    var previousNote: String?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
@@ -295,6 +297,9 @@ struct DeliveryOptionsPreview: View {
                 JPEGPresetSection(presets: presets, options: $options)
                 Text(presets.countLine(scopes.first { $0.scope == scope }?.count ?? 0))
                     .font(.caption).foregroundStyle(AppPalette.secondary)
+                if let previousNote {
+                    Text(previousNote).font(.caption).foregroundStyle(AppPalette.warning).fixedSize(horizontal: false, vertical: true)
+                }
                 HStack {
                     Spacer()
                     Button("取消") {}

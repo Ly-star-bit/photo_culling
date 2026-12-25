@@ -17,6 +17,7 @@ import ImageIO
 /// 8. A9 没套规格时页数只是提醒；A10 序号位数；A12 封面那页渲染失败要报错；A13 跨页小图的键；
 /// 9. 内页印刷 PDF 的 MediaBox / BleedBox / TrimBox；
 /// 10. R15（拼图画布那张表）：备选条「换一批」、去掉一个备选以后悬停的大图清掉。
+/// 另有第二轮分析那张表里的两条：换掉整本相册之前先存一份方案；正文缩到最小还排不完 = 拦、画布有角标。
 enum CollageAlbumAuditSelfTest {
     typealias Check = CollageAlbumEditSelfTest.Check
     typealias Edit = CollageAlbumEditSelfTest
@@ -62,10 +63,166 @@ enum CollageAlbumAuditSelfTest {
         checkPDFBoxes(root.appendingPathComponent("boxes"), check: check)
         print("== R15 备选条悬停的大图")
         checkAltHover(check: check)
+        print("== 换掉整本相册之前先存一份")
+        checkAlbumKept(root.appendingPathComponent("kept"), check: check)
+        print("== 正文放不下（缩到 75% 还排不完）")
+        checkTextOverflow(check: check)
 
         try? FileManager.default.removeItem(at: root)
         print(failures.isEmpty ? "全部通过" : "失败 \(failures.count) 项：" + failures.joined(separator: "；"))
         exit(failures.isEmpty ? 0 : 1)
+    }
+
+    // MARK: - 正文放不下（优化分析第二轮 10）
+
+    /// paragraphs 段短句，每段正好一行。
+    static func bodyText(_ paragraphs: Int, dropCap: Int = 0) -> CollageText {
+        var b = CollageBody(text: Array(repeating: "院子里拍盆景", count: paragraphs).joined(separator: "\n"), columns: 1)
+        b.size = 0.02
+        b.firstLineIndent = 0
+        b.dropCap = dropCap
+        var t = CollageText(lines: [CollageTextLine("盆景手记", font: .songti, weight: .bold, size: 0.04)],
+                            vertical: false, alignH: .leading, alignV: .leading)
+        t.body = b
+        return t
+    }
+
+    @MainActor
+    static func checkTextOverflow(check: Check) {
+        func overflow(_ book: CollageProject) -> [CollagePreflightIssue] {
+            CollagePreflight.run(project: book, hints: [:], texts: false, readable: { _ in true })
+                .filter { $0.message.contains("放不下") }
+        }
+        var book = Review.book()
+        book.bookCover = nil
+        func textPage(_ text: CollageText) -> CollagePage {
+            CollagePage(root: .split(.column, 0.5, .leaf(CollageCell(kind: .empty)), .leaf(.text(text))))
+        }
+        book.pages[1] = textPage(bodyText(4))
+        check(overflow(book).isEmpty, "放得下的正文：不报")
+        book.pages[1] = textPage(bodyText(300))
+        let long = overflow(book)
+        check(long.count == 1 && long.first?.kind == .textOverflow && long.first?.severity == .block
+              && long.first?.page == 1 && long.first?.path == [1],
+              "文字格里的长正文放不下：拦，带第几个跨页、哪一格", long.map(\.message).joined(separator: " "))
+        check(CollageStore.exportConfirmation(long, project: book, pages: nil)?.message.contains("放不下") == true,
+              "导出按钮先问这一条")
+        let store = CollageStore(dataDir: appDataDir)
+        store.loadForTesting(book)
+        store.pageIndex = 1
+        check(store.canvasBadges()[[1]]?.textOverflow == true && store.canvasBadges()[[0]] == nil, "画布上那一格有角标")
+        book.pages[1] = textPage(bodyText(300, dropCap: 3))
+        check(overflow(book).count == 1, "首字下沉的长正文同样拦")
+
+        // 首字下沉的正文也缩字：框高 = 原字号要用的 85%。
+        let short = 1000.0
+        let lineH = 0.02 * short * CollageBody().leading
+        var capped = bodyText(20, dropCap: 3)
+        capped.lines = []
+        let box = CGRect(x: 0, y: 0, width: 600, height: (20 * lineH * 0.85).rounded(.up))
+        if let body = capped.body {
+            let fitted = CollageTypeset.fittedBody(body, body.text, columns: [box], short: short,
+                                                   canvasHeight: Int(box.height))
+            check(fitted.size < body.size && !CollageTypeset.bodyOverflows(capped, in: box, short: short, vars: [:]),
+                  "首字下沉的正文放不下时缩字号、缩完一字不丢",
+                  String(format: "字号 %.4f → %.4f", body.size, fitted.size))
+        }
+
+        // 照片上压的字带正文（画法走 drawFitted，和文字格不是同一条路）。
+        var shot = CollageCell.photo("R1")
+        shot.overlay = CollageOverlay(text: bodyText(600))
+        book.pages[1] = CollagePage(root: .leaf(shot))
+        let pressed = overflow(book)
+        check(pressed.count == 1 && pressed.first?.kind == .textOverflow && pressed.first?.path == [],
+              "照片上压的字带长正文同样拦", pressed.map(\.message).joined(separator: " "))
+        store.loadForTesting(book)
+        store.pageIndex = 1
+        check(store.canvasBadges()[[]]?.textOverflow == true, "照片那一格有角标")
+
+        // 自由图层里的文字、相册封面上的正文。
+        var item = CollageItem()
+        item.kind = .text
+        item.text = bodyText(300)
+        item.width = 0.4
+        item.height = 0.3
+        book.pages[1] = CollagePage(root: .leaf(CollageCell(kind: .empty)))
+        book.pages[1].items = [item]
+        let layer = overflow(book)
+        check(layer.count == 1 && layer.first?.item == item.id && layer.first?.severity == .block,
+              "文字图层里的长正文同样拦，点了选中那个图层", layer.map(\.message).joined(separator: " "))
+        store.loadForTesting(book)
+        store.pageIndex = 1
+        _ = store.canvasBadges()
+        check(store.overflowingItems == [item.id], "画布上那个图层有角标")
+        book.pages[1].items = []
+        book.bookCover = CollageBookCover(front: .split(.column, 0.5, .leaf(CollageCell(kind: .empty)),
+                                                        .leaf(.text(bodyText(300)))))
+        let cover = overflow(book)
+        check(cover.count == 1 && cover.first?.kind == .cover && cover.first?.severity == .block && cover.first?.path == [1],
+              "封面上的长正文放不下：拦", cover.map(\.message).joined(separator: " "))
+    }
+
+    // MARK: - 换掉整本相册之前先存一份（优化分析第二轮 7）
+
+    @MainActor
+    static func checkAlbumKept(_ dir: URL, check: Check) {
+        let photos = realPhotos(6, in: dir)
+        guard photos.count == 6 else {
+            check(false, "写得出合成原图", "")
+            return
+        }
+        var book = realBook(photos, spreads: 3)
+        var printer = CollageCanvas.albums[1]
+        printer.name = "自检印厂 25×25"
+        printer.binding = .glued
+        book.canvas = printer
+        func store(_ project: CollageProject? = nil) -> CollageStore {
+            let store = CollageStore(dataDir: appDataDir)
+            store.loadForTesting(project ?? book)
+            return store
+        }
+        /// 方案栏里每个相册方案有几个跨页（不是相册记 0）。
+        func saved(_ store: CollageStore) -> [Int] {
+            store.variants.map { $0.project.mode == .album ? $0.project.pages.count : 0 }
+        }
+        let one = store()
+        one.setMode(.single)
+        check(one.project.pages.count == 1 && saved(one) == [3] && one.activeVariantID == nil,
+              "切回单张：整本先存成方案（3 个跨页），方案栏不标「改过」", "\(saved(one))")
+        one.setMode(.album)
+        check(one.project.canvas == printer, "切回相册：沿用原来的印厂规格", one.project.canvas.name)
+        if let id = one.variants.first?.id { one.openVariant(id) }
+        check(one.project.pages.count == 3 && one.project.canvas == printer, "点那个方案：整本回来", "\(one.project.pages.count)")
+        let two = store()
+        two.setMode(.single)
+        two.undo()
+        check(two.project.mode == .album && two.project.pages == book.pages && two.project.canvas == printer,
+              "⌘Z 照样撤得回来", "\(two.project.pages.count)")
+        for kit in [CollageKitID.contactRoll, .fashionIssue] {
+            let s = store()
+            var outcome: CollageStore.KitOutcome?
+            s.applyKit(kit, outcome: { outcome = $0 })
+            Export.spin(120) { outcome != nil }
+            let kept = saved(s)
+            let landed = outcome == .landed && s.project.mode == .single
+            s.setMode(.album)
+            check(landed && kept == [3] && s.project.canvas == printer,
+                  "「\(kit.name)」换掉整本：先存成方案，切回相册还是原规格",
+                  "\(String(describing: outcome)) \(kept) \(s.project.canvas.name)")
+        }
+        var full = book
+        full.variants = (0..<CollageStore.maxVariants).map { i in
+            var other = book.variantSnapshot
+            other.title = "别的 \(i)"
+            return CollageVariant(id: String(format: "%08x", i), name: "方案 \(i + 1)", savedAt: Date(), project: other)
+        }
+        let crowded = store(full)
+        check(crowded.albumReplaceConfirmation != nil && store().albumReplaceConfirmation == nil,
+              "方案满了：界面先问一句（没满不问）", crowded.albumReplaceConfirmation ?? "没问")
+        crowded.setMode(.single)
+        crowded.undo()
+        check(crowded.variants.count == CollageStore.maxVariants && crowded.project.pages.count == 3,
+              "确认换掉：不存第 31 个，⌘Z 撤得回来", "\(crowded.variants.count) / \(crowded.project.pages.count)")
     }
 
     // MARK: - 小工具

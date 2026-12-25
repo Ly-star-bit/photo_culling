@@ -204,6 +204,20 @@ enum DeliveryLedger {
         return stat(path, &st) == 0 ? "\(st.st_dev):\(st.st_ino)" : nil
     }
 
+    /// `folder` 里还在的、记录里导出 JPG / 精华写进去的文件名（小写：APFS 默认不分大小写）。删掉了、挪走了的不算。
+    /// 文件夹按本身（设备号 + inode）对；只 stat 末级名字对得上的那几条记录（别的可能在没挂上的盘上）。
+    static func previousFiles(in folder: URL, records: [DeliveryRecord]) -> Set<String> {
+        guard let key = fileID(folder.path) else { return [] }
+        let exported = [DeliveryRecord.Kind.jpeg.rawValue, DeliveryRecord.Kind.highlights.rawValue]
+        let leaf = folder.lastPathComponent.lowercased()
+        let mine = records.filter {
+            exported.contains($0.kind) && URL(fileURLWithPath: $0.folder).lastPathComponent.lowercased() == leaf
+                && fileID($0.folder) == key
+        }
+        guard !mine.isEmpty, let present = try? FileManager.default.contentsOfDirectory(atPath: folder.path) else { return [] }
+        return Set(mine.flatMap { $0.files.map { $0.file.lowercased() } }).intersection(present.map { $0.lowercased() })
+    }
+
     /// 这一场的一张照片（在主线程上从 BatchItem 抄出来，交给后台比对）。
     struct SessionPhoto {
         let id: String

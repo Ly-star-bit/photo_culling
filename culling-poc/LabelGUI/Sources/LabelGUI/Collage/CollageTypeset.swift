@@ -1664,18 +1664,52 @@ enum CollageTypeset {
         }
     }
 
+    /// drawBody 发现有字没排进去就记一笔（只在 bodyOverflows 排版时装上，平时是 nil）。
+    private final class OverflowProbe: @unchecked Sendable { var lost = false }
+    @TaskLocal private static var overflowProbe: OverflowProbe?
+
+    /// 这块字按出图的排法（正文缩到最小 75% 之后）还有没有排不进去、印不出来的正文：走一遍和出图同一个画法、
+    /// 画进 1×1 的废画布。rect、short 是成品尺寸（和出图记录同一组数）。fitted = 照片上压的字（字号、位置已经
+    /// 定好，同 drawFitted）；否则同 draw（文字格、文字图层）。没有正文、正文是灰条 = false。
+    static func bodyOverflows(_ text: CollageText, in rect: CGRect, short: Double, vars: [String: String],
+                              fitted: Bool = false) -> Bool {
+        guard let body = text.body, bodyKind(body, vars: vars) != "bars" else { return false }
+        // 框小到整块字都不画，正文当然也一个字出不来。
+        guard rect.width > 2, rect.height > 2 else { return true }
+        guard let ctx = CGContext(data: nil, width: 1, height: 1, bitsPerComponent: 8, bytesPerRow: 4,
+                                  space: CGColorSpaceCreateDeviceRGB(),
+                                  bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return false }
+        let probe = OverflowProbe()
+        let height = Int(max(rect.maxY, 1).rounded(.up))
+        $overflowProbe.withValue(probe) {
+            if fitted {
+                drawFitted(text, in: rect, ctx: ctx, short: short, vars: vars, canvasHeight: height)
+            } else {
+                draw(text, in: rect, ctx: ctx, short: short, vars: vars, canvasHeight: height)
+            }
+        }
+        return probe.lost
+    }
+
     /// 正文排进 rect：CTFramesetter 一栏一栏往下接（上一栏放不下的从下一栏接着排）；文字为空画灰条。
     private static func drawBody(_ body: CollageBody, in rect: CGRect, ctx: CGContext, short: Double,
                                  vars: [String: String], canvasHeight: Int, owner: String) {
         let size = body.size * short
-        guard size > 0.3, rect.width > CGFloat(size * 2), rect.height > CGFloat(size) else { return }
-        let cols = bodyColumns(body, in: rect, short: short)
         let text = bodyText(body, vars: vars)
-        if text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+        let blank = text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        guard size > 0.3, rect.width > CGFloat(size * 2), rect.height > CGFloat(size) else {
+            // 连一行都放不下：一个字都不画。
+            if !blank { overflowProbe?.lost = true }
+            return
+        }
+        let cols = bodyColumns(body, in: rect, short: short)
+        if blank {
             drawBars(body, columns: cols, ctx: ctx, short: short, owner: owner)
         } else {
-            drawBodyText(fittedBody(body, text, columns: cols, short: short), text, columns: cols, ctx: ctx, short: short,
-                         canvasHeight: canvasHeight)
+            let fitted = fittedBody(body, text, columns: cols, short: short, canvasHeight: canvasHeight)
+            if !drawBodyText(fitted, text, columns: cols, ctx: ctx, short: short, canvasHeight: canvasHeight) {
+                overflowProbe?.lost = true
+            }
         }
         guard body.columnRule, cols.count > 1 else { return }
         // 栏线：在栏距正中，墨色四成（报纸的栏线是细的、浅的）。
@@ -1697,10 +1731,16 @@ enum CollageTypeset {
 
     /// 正文排不下（格子比排版时想的矮：换了画布比例，「报纸风 · 英文复古」1:1 时正文格只装得下 3 行、要 5 行）：
     /// 字号一档档缩（每档 5%，最小 75%）到排得下，不悄悄丢掉后面的字（以前停在「focal length,」，后面的参数没了）。
-    /// 栏的位置、栏距照原字号（对着上面的网格），只缩字。排得下 = 原样（一个像素都不变）；首字下沉的正文照旧不缩。
-    static func fittedBody(_ body: CollageBody, _ text: String, columns cols: [CGRect], short: Double) -> CollageBody {
-        guard body.dropCap == 0, !cols.isEmpty else { return body }
+    /// 栏的位置、栏距照原字号（对着上面的网格），只缩字。排得下 = 原样（一个像素都不变）。缩到 75% 还排不下的
+    /// 由 bodyOverflows 查出来（导出前检查「文字放不下」）。
+    static func fittedBody(_ body: CollageBody, _ text: String, columns cols: [CGRect], short: Double,
+                           canvasHeight: Int) -> CollageBody {
+        guard !cols.isEmpty else { return body }
         func fits(_ b: CollageBody) -> Bool {
+            // 首字下沉（横排）：首字挖掉了一块，照真排的那一套量（不画）。
+            if b.dropCap > 0, !b.vertical {
+                return drawBodyText(b, text, columns: cols, ctx: nil, short: short, canvasHeight: canvasHeight)
+            }
             let attributed = bodyString(b, text, size: b.size * short, capFirst: false)
             let setter = TextLayoutLock.framesetter(attributed)
             let total = attributed.length
@@ -1781,8 +1821,10 @@ enum CollageTypeset {
         return out
     }
 
-    private static func drawBodyText(_ body: CollageBody, _ text: String, columns cols: [CGRect], ctx: CGContext,
-                                     short: Double, canvasHeight: Int) {
+    /// 返回正文排完了没有（只剩空白不算丢字）；ctx = nil 只排版、不画。
+    @discardableResult
+    private static func drawBodyText(_ body: CollageBody, _ text: String, columns cols: [CGRect], ctx: CGContext?,
+                                     short: Double, canvasHeight: Int) -> Bool {
         let size = body.size * short
         let lineH = body.leading * size
         // 首字下沉（横排）：第一个字单独拿出来放大，压住开头几行，正文绕开它。
@@ -1800,11 +1842,11 @@ enum CollageTypeset {
         // 平衡分栏：每栏排几行（nil = 照旧一栏排满再接下一栏）。
         let quota = cap == nil ? balancedQuota(body, setter: setter, columns: cols, lineHeight: lineH) : nil
         var location = 0
-        ctx.saveGState()
+        ctx?.saveGState()
         // CoreText 的坐标（y 朝上）：和 drawLine 同一个翻法，左上原点的 rect (x, y) 换成 (x, h − y − 高)。
-        ctx.translateBy(x: 0, y: h)
-        ctx.scaleBy(x: 1, y: -1)
-        ctx.textMatrix = .identity
+        ctx?.translateBy(x: 0, y: h)
+        ctx?.scaleBy(x: 1, y: -1)
+        ctx?.textMatrix = .identity
         for (i, col) in cols.enumerated() where location < total {
             var box = CGRect(x: col.minX, y: h - col.maxY, width: col.width, height: col.height)
             // 平衡：这一栏的框收到正好装下分给它的几行（多留半行，装不下下一行），顶边 / 右边不动；最后一栏照旧整栏，
@@ -1868,8 +1910,8 @@ enum CollageTypeset {
             }
             let frame = TextLayoutLock.frame(setter, CFRange(location: location, length: 0),
                                                  CGPath(rect: box, transform: nil), attrs as CFDictionary)
-            CTFrameDraw(frame, ctx)
-            if let capLine, CFArrayGetCount(CTFrameGetLines(frame)) > 0 {
+            if let ctx { CTFrameDraw(frame, ctx) }
+            if let ctx, let capLine, CFArrayGetCount(CTFrameGetLines(frame)) > 0 {
                 // 第 N 行的基线 = 第 1 行的行原点（相对栏框左下角）往下 N − 1 个行高（行高是定死的）：
                 // 正文不到 N 行时首字也照样占 N 行的位置。
                 var first = CGPoint.zero
@@ -1882,7 +1924,8 @@ enum CollageTypeset {
             guard visible.length > 0 else { break }
             location += visible.length
         }
-        ctx.restoreGState()
+        ctx?.restoreGState()
+        return (attributed.string as NSString).substring(from: min(location, total)).allSatisfy(\.isWhitespace)
     }
 
     /// 平衡分栏：整段先排进一栏宽、不限长的框里数出几行（栏都一样宽，分开排时断行和这里一样），再平均分给各栏，

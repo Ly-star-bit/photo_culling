@@ -18,8 +18,16 @@ J–M 组是不规矩的输入（优化分析 2026-11-18 edge 维度，纯函数
      一模一样的两张都改了名的不认；「人工改判 N」只数现有照片（EC-02）
   L  文件名主干到 251 个字符照常分析；名字像照片的文件夹不算一张（EC-06）
   M  thresholds.json 里 1e19 / 负数：--verdicts 不崩、夹到滑杆两头（EC-04）
+
+N–Q 组是「照片丢了 / 换了 / 漏了」的几种：
+  N  RAW+JPG 里 JPG 截断、0 字节：从 RAW 解、不判废，单独说 JPG 坏了；重新拷一张好的就换回 JPG
+  O  同一个路径换了另一张同名照片（拍摄时间和大小都不同）：旧改判、客户选中、备注不沿用、另存备份；原地存回过的保住；
+     没重新分析就写 XMP 时换掉的那张不写、点名
+  P  读不了的子文件夹、链接进来的子文件夹：说清楚没读，不跟链接
+  Q  截断的 PNG / HEIC 认作文件损坏，完整的（含后面接了东西的）不误判
+  R  掉出「最近 15 场」以后文件夹改名：打开新路径还是原来那一场（全量书签索引）
 """
-import hashlib, json, os, random, re, shutil, subprocess, sys, tempfile
+import hashlib, json, os, random, re, shutil, struct, subprocess, sys, tempfile
 
 BIN = os.path.abspath(sys.argv[1])
 PARENT = sys.argv[2] if len(sys.argv) > 2 else \
@@ -89,6 +97,86 @@ def image(fmt, n):
     return _pool[key]
 
 
+def dng(path, when, seed, w=600, h=400):
+    """手写一张最小的 CFA DNG（ImageIO 解得开），带 EXIF 拍摄时间；seed 不同画面不同。"""
+    r = random.Random(seed)
+    pixels = bytearray()
+    for y in range(h):
+        for x in range(w):
+            pixels += struct.pack("<H", 8000 + ((x // 8 + y // 8) % 2) * 22000 + r.randrange(2000))
+    stamp = when.encode() + b"\0"
+    unit = [(1, 1), (0, 1), (0, 1), (0, 1), (1, 1), (0, 1), (0, 1), (0, 1), (1, 1)]
+    entries = [(254, 4, [0]), (256, 4, [w]), (257, 4, [h]), (258, 3, [16]), (259, 3, [1]), (262, 3, [32803]),
+               (271, 2, b"Synth\0"), (272, 2, b"SynthRaw\0"), (273, 4, "strip"), (274, 3, [1]), (277, 3, [1]),
+               (278, 4, [h]), (279, 4, [len(pixels)]), (284, 3, [1]), (306, 2, stamp), (33421, 3, [2, 2]),
+               (33422, 1, bytes([0, 1, 1, 2])), (34665, 4, "exif"), (50706, 1, bytes([1, 4, 0, 0])),
+               (50707, 1, bytes([1, 1, 0, 0])), (50708, 2, b"Synth Raw\0"), (50714, 3, [0]), (50717, 4, [65535]),
+               (50721, 10, unit), (50728, 5, [(1, 1)] * 3), (50778, 3, [21])]
+    data_at = 8 + 2 + 12 * len(entries) + 4
+    blobs = bytearray()
+    records = []
+    for tag, kind, value in entries:
+        if isinstance(value, str):
+            records.append((tag, kind, 1, value))
+            continue
+        if isinstance(value, bytes):
+            raw, count = value, len(value)
+        elif kind in (5, 10):
+            raw = b"".join(struct.pack("<II" if kind == 5 else "<ii", *v) for v in value)
+            count = len(value)
+        else:
+            raw, count = struct.pack("<%d%s" % (len(value), "H" if kind == 3 else "I"), *value), len(value)
+        if len(raw) <= 4:
+            records.append((tag, kind, count, raw.ljust(4, b"\0")))
+        else:
+            records.append((tag, kind, count, struct.pack("<I", data_at + len(blobs))))
+            blobs += raw + b"\0" * (len(raw) % 2)
+    exif_at = data_at + len(blobs)
+    value_at = exif_at + 2 + 12 + 4
+    blobs += struct.pack("<HHHII", 1, 36867, 2, len(stamp), value_at) + struct.pack("<I", 0) + stamp
+    blobs += b"\0" * (len(blobs) % 2)
+    strip_at = data_at + len(blobs)
+    out = bytearray(b"II" + struct.pack("<HI", 42, 8) + struct.pack("<H", len(records)))
+    for tag, kind, count, value in records:
+        if value == "exif":
+            value = struct.pack("<I", exif_at)
+        elif value == "strip":
+            value = struct.pack("<I", strip_at)
+        out += struct.pack("<HHI", tag, kind, count) + value
+    out += struct.pack("<I", 0) + blobs + pixels
+    with open(path, "wb") as f:
+        f.write(out)
+
+
+def convert(src, dst, fmt):
+    r = subprocess.run(["sips", "-s", "format", fmt, src, "--out", dst], capture_output=True, text=True)
+    return r.returncode == 0 and os.path.exists(dst) and os.path.getsize(dst) > 0
+
+
+def shot(shoot, rel, minute, seed, fmt="jpeg"):
+    """一张带拍摄时间（2026-03-21 10:<minute>）的照片：从手写 DNG 用 sips 转出来（拍摄时间跟着带过去）。"""
+    path = os.path.join(shoot.root, rel)
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    raw = os.path.join(SRC, f"shot-{seed}.dng")
+    dng(raw, f"2026:03:21 10:{minute:02d}:00", seed)
+    if not convert(raw, path, fmt):
+        sys.exit(f"sips 从 DNG 转 {fmt} 失败")
+    return path
+
+
+def cut(path, keep):
+    """只留前 keep 成。"""
+    with open(path, "rb") as f:
+        data = f.read()
+    with open(path, "wb") as f:
+        f.write(data[:int(len(data) * keep)])
+
+
+def append(path, data):
+    with open(path, "ab") as f:
+        f.write(data)
+
+
 _serial = [0]
 
 
@@ -130,6 +218,10 @@ class Shoot:
         done = re.search(r"Done: (\d+) analyzed, (\d+) reused", r.stdout)
         failed = re.search(r"Failed \(\d+\): (.*)", r.stdout)
         refound = re.search(r"Refound by fingerprint \(\d+\): (.*)", r.stdout)
+        def names(label):
+            m = re.search(r"^" + label + r" \(\d+\): (.*)$", r.stdout, re.M)
+            return m.group(1).split(", ") if m else []
+        backup = re.search(r"^Old records saved: (.*)$", r.stdout, re.M)
         if r.returncode != 0 or not done:
             print("    [stdout] " + r.stdout.strip()[-600:])
             print("    [stderr] " + r.stderr.strip()[-600:])
@@ -139,6 +231,11 @@ class Shoot:
             "reused": int(done.group(2)) if done else -1,
             "failed": failed.group(1).split(", ") if failed else [],
             "refound": refound.group(1).split(", ") if refound else [],
+            "corrupt": names("Corrupt"),
+            "broken_jpg": names("Broken JPG, RAW used"),
+            "skipped": names("Skipped folders"),
+            "replaced": names("Replaced"),
+            "backup": backup.group(1) if backup else None,
         }
 
     def ids(self):
@@ -612,9 +709,171 @@ def run_edge_groups():
     check(not out.startswith("rc=") and "阈值: 对焦 150.0 · 曝光裁切 0.005 · 人脸质量 1.0" in out,
           f"对焦 1e19、曝光 -5、人脸质量 99 → 夹到 150 / 0.005 / 1（实际 {out[-300:]!r}）")
 
+def read_json(shoot, name, default=None):
+    try:
+        with open(os.path.join(shoot.session, name)) as f:
+            return json.load(f)
+    except FileNotFoundError:
+        return default
+
+
+def run_loss_groups():
+    print("N. RAW+JPG 里 JPG 截断 / 0 字节：从 RAW 解、按画面判，单独说 JPG 坏了")
+    n = Shoot("shoot_n")
+    for i, name in enumerate(["ok", "trunc", "zero"]):
+        dng(os.path.join(n.root, name + ".dng"), f"2026:03:21 11:0{i}:00", 500 + i)
+        convert(os.path.join(n.root, name + ".dng"), os.path.join(n.root, name + ".jpg"), "jpeg")
+    good = os.path.join(WORK, "n-trunc-good.jpg")
+    shutil.copy2(os.path.join(n.root, "trunc.jpg"), good)
+    cut(os.path.join(n.root, "trunc.jpg"), 0.5)
+    cut(os.path.join(n.root, "zero.jpg"), 0.0)
+    res = n.analyze()
+    check(res["ok"] and res["analyzed"] == 3 and res["failed"] == [] and res["corrupt"] == [],
+          f"三张都进网格、没有判文件损坏的（实际 分析 {res['analyzed']}、失败 {res['failed']}、损坏 {res['corrupt']}）")
+    check(sorted(res["broken_jpg"]) == ["trunc", "zero"], f"单独点名 JPG 坏了的两张（实际 {res['broken_jpg']}）")
+    by_raw, by_decode = n.ids()
+    check(by_decode.get("trunc.dng") == "trunc" and by_decode.get("zero.dng") == "zero" and by_decode.get("ok.jpg") == "ok",
+          f"坏的两张从 RAW 解，好的照旧用 JPG（实际 {sorted(by_decode)}）")
+    out = n.verdicts_text("--per-photo")
+    check("理由 文件损坏" not in out and "JPG 坏了（RAW 可用）2 张" in out,
+          f"打开这一场：没有「文件损坏」的废片，写着 JPG 坏了 2 张（实际 {out[-500:]!r}）")
+    expect_run(n.analyze(), 0, 3, "再跑一次（坏的那两张原样复用）")
+    shutil.copy2(good, os.path.join(n.root, "trunc.jpg"))
+    res = n.analyze()
+    check(res["analyzed"] == 1 and res["broken_jpg"] == ["zero"] and n.ids()[1].get("trunc.jpg") == "trunc",
+          f"重新拷了一张好的：只重算这张、换回从 JPG 解（实际 分析 {res['analyzed']}、坏 JPG {res['broken_jpg']}）")
+    # 老版本分析的样子：按坏 JPG 解、判了文件损坏。重新分析改从 RAW 看。
+    jpg = os.path.join(n.root, "zero.jpg")
+    with open(good, "rb") as f:
+        head = f.read()
+    with open(jpg, "wb") as f:
+        f.write(head[:len(head) // 2])
+    stamp = os.stat(jpg)
+
+    def old_manifest(j):
+        for p in j["photos"]:
+            if p["id"] == "zero":
+                p["decode_path"] = jpg
+                p.pop("broken_jpg_path", None)
+
+    def old_layer1(j):
+        for row in j["results"]:
+            if row["id"] == "zero":
+                row.update(src_size=stamp.st_size, src_mtime=stamp.st_mtime, file_corrupt=True)
+                for key in ("broken_jpg_size", "broken_jpg_mtime", "raw_size", "raw_mtime"):
+                    row.pop(key, None)
+
+    n.edit("manifest.json", old_manifest)
+    n.edit("layer1_results.json", old_layer1)
+    res = n.analyze()
+    check(res["analyzed"] == 1 and res["broken_jpg"] == ["zero"] and res["corrupt"] == []
+          and n.ids()[1].get("zero.dng") == "zero",
+          f"老结果里按坏 JPG 判的那张重算、改从 RAW 解（实际 分析 {res['analyzed']}、损坏 {res['corrupt']}）")
+
+    print("O. 同一个路径换了另一张同名照片：旧记录不沿用、另存备份；原地存回过的保住")
+    o = Shoot("shoot_o")
+    for i, name in enumerate(["A", "B", "C", "D"]):
+        shot(o, name + ".JPG", i, 600 + i)
+    expect_run(o.analyze(), 4, 0, "第一次")
+    o.write("overrides.json", {"A": "精选", "B": "废片", "C": "精选", "D": "废片"})
+    o.write("client_picks.json", ["A", "C"])
+    o.write("client_notes.json", {"A": "去路人", "C": "瘦脸"})
+    shot(o, "A.JPG", 30, 900)                          # 另一张：拍摄时间、大小都不同
+    append(os.path.join(o.root, "B.JPG"), b"\0" * 512)  # 原地存回：大小变、拍摄时间不变
+    r = subprocess.run([BIN, "--export-xmp", o.root], env=env_for(o.data), capture_output=True, text=True, timeout=300)
+    check(not os.path.exists(os.path.join(o.root, "A.xmp")),
+          "没重新分析就写 XMP：换掉的 A 旁边不写")
+    check(os.path.exists(os.path.join(o.root, "B.xmp")) and os.path.exists(os.path.join(o.root, "C.xmp")),
+          "原地存回过的 B、没动过的 C 照写")
+    check("和分析时不是同一个文件" in r.stdout and re.search(r"没写 XMP: A\b", r.stdout) is not None,
+          f"点名说 A 没写（实际 {r.stdout[-500:]!r}）")
+    res = o.analyze()
+    check(res["replaced"] == ["A"], f"认出换过的只有 A（实际 {res['replaced']}）")
+    check(read_json(o, "overrides.json") == {"B": "废片", "C": "精选", "D": "废片"},
+          f"A 的旧改判拿掉，B（原地存回）C D 的还在（实际 {read_json(o, 'overrides.json')}）")
+    check(read_json(o, "client_picks.json") == ["C"] and read_json(o, "client_notes.json") == {"C": "瘦脸"},
+          f"A 的客户选中、备注也拿掉（实际 {read_json(o, 'client_picks.json')} {read_json(o, 'client_notes.json')}）")
+    backup = res["backup"]
+    saved = None
+    if backup and os.path.exists(os.path.join(backup, "overrides.json")):
+        with open(os.path.join(backup, "overrides.json")) as f:
+            saved = json.load(f)
+    check(saved is not None and saved.get("A") == "精选", f"旧记录另存了一份（{backup}）")
+    check(o.verdicts().get("A") != "精选" and o.verdicts().get("B") == "废片", "打开这一场：A 按新照片自动判，B 还是废片")
+    # 隔了一批才轮到同一个编号：D 先移走（分析一次），以后来一张同名的别的照片，旧改判照样不套上去。
+    o.rm("D.JPG")
+    o.analyze()
+    shot(o, "D.JPG", 45, 950)
+    res = o.analyze()
+    check(res["replaced"] == ["D"] and "D" not in (read_json(o, "overrides.json") or {}),
+          f"移走以后隔一次又来一张同名的：也认得出换过（实际 {res['replaced']} {read_json(o, 'overrides.json')}）")
+
+    print("P. 读不了的子文件夹、链接进来的子文件夹：说清楚没读")
+    p = Shoot("shoot_p")
+    p.put("A.JPG"); p.put("锁住的/B.JPG")
+    outside = os.path.join(WORK, "p-outside")
+    put(outside, "C.JPG")
+    os.symlink(outside, os.path.join(p.root, "链进来的"))
+    locked = os.path.join(p.root, "锁住的")
+    os.chmod(locked, 0)
+    try:
+        res = p.analyze()
+        check(res["analyzed"] == 1, f"只分析得到 A（实际 {res['analyzed']}）")
+        check(sorted(res["skipped"]) == ["链进来的 [link]", "锁住的 [unreadable]"],
+              f"没读的两个子文件夹点名（实际 {res['skipped']}）")
+        out = p.verdicts_text()
+        check("2 个子文件夹没读" in out, f"打开这一场也说得出来（实际 {out[:600]!r}）")
+    finally:
+        os.chmod(locked, 0o755)
+
+    print("Q. 截断的 PNG / HEIC 认作文件损坏，完整的不误判")
+    q = Shoot("shoot_q")
+    names = ["pngok", "pngtail", "pngcut"]
+    for i, name in enumerate(names):
+        shot(q, name + ".png", 10 + i, 700 + i, "png")
+    append(os.path.join(q.root, "pngtail.png"), b"\x11" * 100000)
+    cut(os.path.join(q.root, "pngcut.png"), 0.6)
+    raw = os.path.join(SRC, "shot-800.dng")
+    dng(raw, "2026:03:21 10:20:00", 800)
+    heic = convert(raw, os.path.join(q.root, "heicok.heic"), "heic")
+    if heic:
+        shutil.copyfile(os.path.join(q.root, "heicok.heic"), os.path.join(q.root, "heiccut.heic"))
+        cut(os.path.join(q.root, "heiccut.heic"), 0.9)
+    else:
+        print("  skip 这台机器编不出 HEIC（虚拟机），HEIF 的盒子判断在 --delivery-selftest 里测")
+    res = q.analyze()
+    want = sorted(["pngcut"] + (["heiccut"] if heic else []))
+    check(sorted(res["corrupt"]) == want, f"文件损坏的只有截断的 {want}（实际 {res['corrupt']}、解不开 {res['failed']}）")
+
+    print("R. 掉出「最近 15 场」以后文件夹改名：打开新路径还是原来那一场")
+    base = Shoot("shoot_r")
+    base.put("R_1.JPG"); base.put("R_2.JPG")
+    expect_run(base.analyze(), 2, 0, "第一次")
+    base.write("overrides.json", {"R_1": "精选"})
+
+    def run(folder):
+        return subprocess.run([BIN, "--analyze", folder], env=env_for(base.data),
+                              capture_output=True, text=True, timeout=300)
+
+    for i in range(16):
+        other = os.path.join(WORK, f"shoot_r_other_{i}")
+        put(other, "X.JPG")
+        run(other)
+    with open(os.path.join(base.data, "sessions.json")) as f:
+        listed = [e["path"] for e in json.load(f)]
+    check(len(listed) == 15 and base.root not in listed, f"第 17 场以后最早那场掉出了菜单（菜单里 {len(listed)} 场）")
+    renamed = base.root + "_已交付"
+    os.rename(base.root, renamed)
+    base.root = renamed
+    out = base.verdicts_text("--per-photo")
+    check("照片 2 ·" in out and re.search(r"^  R_1 精选", out, re.M) is not None,
+          f"打开改名以后的文件夹：两张照片、改判都在，不是空场次（实际 {out[:400]!r}）")
+
+
 # 中途抛异常（比如分析失败、manifest 没写出来）也要删工作目录：它在 .build 底下，CI 会把 .build 整个缓存起来。
 try:
     run_all()
+    run_loss_groups()
 finally:
     if os.environ.get("KEEP") == "1":
         print(f"工作目录留着: {WORK} {LINKED_WORK}")

@@ -21,6 +21,7 @@ import ImageIO
 ///     真读一个系统盘上的 DCIM 文件夹不算卡；编的卷属性（CardImporter.volumeFactsOverride，不挂真的卡 —— hdiutil 挂的映像
 ///     会弹「可移除的宗卷」授权框）打开卡上的 DCIM/100CANON：移废片、写 XMP、高 ISO 复制、导出到卡上、选片确认表存到卡上、复制原片到卡上、水印导出到卡上（含「导出到 水印导出/」）、拼图默认目录和「选择…」选到卡上都挡住，
 ///     卡上一个文件都没多、没少；导出到卡外照常；外置 SSD 上的工作文件夹照常。
+///   - 分析之后原图被同名覆盖保存：打开场次、导出拼图前重做预览（SourceRefresh），拼图里的尺寸跟着换，导出先问一句。
 /// 只写数据目录；退出前删掉造出来的照片文件夹。
 @MainActor
 enum SessionMoveSelfTest {
@@ -56,6 +57,7 @@ enum SessionMoveSelfTest {
         renamedThenPicked(root.appendingPathComponent("pick"), model: model)
         copyIsNotAdopted(root.appendingPathComponent("copy"), batch: model.batch)
         reopenFromMenu(root.appendingPathComponent("menu"), batch: model.batch)
+        droppedFromRecents(root.appendingPathComponent("dropped"), batch: model.batch)
         unmatchedNotClaimed(root.appendingPathComponent("unmatched"), batch: model.batch)
         idOnlyRowsFollow(root.appendingPathComponent("idonly"), batch: model.batch)
         newFolderAtOldPath(root.appendingPathComponent("old-path"), batch: model.batch)
@@ -67,9 +69,129 @@ enum SessionMoveSelfTest {
         liveBridgeAfterGUIRebase(root.appendingPathComponent("live-after-gui"), batch: model.batch)
         cardTable(root.appendingPathComponent("card-table"))
         cardSession(root.appendingPathComponent("card"), model: model)
+        sourceReplaced(root.appendingPathComponent("replaced"), model: model)
         try? FileManager.default.removeItem(at: root)
         print("session-move-selftest: \(passes) 通过 \(failures) 失败")
         exit(failures == 0 ? 0 : 1)
+    }
+
+    // MARK: - 分析之后原图被覆盖保存（优化分析第二轮 11）
+
+    private static func solid(width: Int, height: Int, color: (CGFloat, CGFloat, CGFloat)) -> Data {
+        let data = NSMutableData()
+        guard let ctx = CGContext(data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: 0,
+                                  space: CGColorSpace(name: CGColorSpace.sRGB)!,
+                                  bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue) else { return Data() }
+        ctx.setFillColor(CGColor(srgbRed: color.0, green: color.1, blue: color.2, alpha: 1))
+        ctx.fill(CGRect(x: 0, y: 0, width: width, height: height))
+        guard let image = ctx.makeImage(),
+              let dest = CGImageDestinationCreateWithData(data, "public.jpeg" as CFString, 1, nil) else { return Data() }
+        CGImageDestinationAddImage(dest, image, nil)
+        CGImageDestinationFinalize(dest)
+        return data as Data
+    }
+
+    /// 图正中那个像素（画进 1×1 取）。
+    private static func center(_ url: URL) -> (r: Int, g: Int, b: Int) {
+        var px = [UInt8](repeating: 0, count: 4)
+        guard let source = CGImageSourceCreateWithURL(url as CFURL, nil),
+              let image = CGImageSourceCreateImageAtIndex(source, 0, nil)?
+                  .cropping(to: CGRect(x: 20, y: 20, width: 8, height: 8)),
+              let ctx = CGContext(data: &px, width: 1, height: 1, bitsPerComponent: 8, bytesPerRow: 4,
+                                  space: CGColorSpace(name: CGColorSpace.sRGB)!,
+                                  bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue) else { return (0, 0, 0) }
+        ctx.draw(image, in: CGRect(x: 0, y: 0, width: 1, height: 1))
+        return (Int(px[0]), Int(px[1]), Int(px[2]))
+    }
+
+    static func sourceReplaced(_ dir: URL, model: AppModel) {
+        let batch = model.batch
+        let fakes = [Fake(id: "DSCF0001", raw: "DSCF0001.JPG", jpeg: true),
+                     Fake(id: "DSCF0002", raw: "DSCF0002.JPG", jpeg: true)]
+        FileSafetySelfTest.writeShoot(dir, fakes)
+        let session = appDataDir.appendingPathComponent("sessions/" + key(dir))
+        let previews = session.appendingPathComponent("previews")
+        try? FileManager.default.createDirectory(at: previews, withIntermediateDirectories: true)
+        let originals = fakes.map { dir.appendingPathComponent($0.raw) }
+        // 两张红、绿的原图，预览和 layer1 的指纹都照「分析过」写好。
+        for (i, url) in originals.enumerated() {
+            try? solid(width: 600, height: 400, color: i == 0 ? (0.8, 0.1, 0.1) : (0.1, 0.7, 0.1)).write(to: url)
+            if let loaded = ImageLoader.load(url) {
+                _ = ImageLoader.savePreview(loaded.display, to: previews.appendingPathComponent("\(fakes[i].id).jpg"))
+            }
+        }
+        let layer1URL = session.appendingPathComponent("layer1_results.json")
+        if let data = try? Data(contentsOf: layer1URL),
+           var json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+           var rows = json["results"] as? [[String: Any]] {
+            for i in rows.indices {
+                guard let stamp = ImageLoader.FileStamp.of(originals[i]) else { continue }
+                rows[i]["src_size"] = stamp.size
+                rows[i]["src_mtime"] = stamp.mtime
+            }
+            json["results"] = rows
+            try? (try? JSONSerialization.data(withJSONObject: json))?.write(to: layer1URL)
+        }
+        let preview = fakes.map { previews.appendingPathComponent("\($0.id).jpg") }
+        func settle() { FileSafetySelfTest.waitUntil { batch.sourceRefreshDone } }
+        check(!batch.refreshesSourcesOnOpen, "命令行里打开场次默认不在后台比原图（不掺进完成摘要）")
+        batch.refreshesSourcesOnOpen = true
+        defer { batch.refreshesSourcesOnOpen = false }
+
+        _ = batch.switchSession(to: dir)
+        settle()
+        let kept = preview.map { try? Data(contentsOf: $0) }
+        check(batch.items.count == 2 && SourceRefresh.entries(in: session).isEmpty && !batch.progressText.contains("改过"),
+              "原图没动：打开场次什么都不做")
+
+        model.ensureCollageAttached()
+        model.collage.importFromBatch(ids: fakes.map(\.id), batch: batch, layout: true)
+        FileSafetySelfTest.waitUntil { model.collage.project.photos.count == 2 && !model.collage.project.pages.isEmpty }
+        func ref(_ i: Int) -> CollagePhotoRef? { model.collage.project.photos.first { $0.id == fakes[i].id } }
+        check(ref(0)?.width == 600 && ref(0)?.height == 400, "拼图里记着分析时的尺寸")
+
+        // 第 1 张在别的软件里裁成方的、调成蓝的存回原文件；第 2 张只是修改时间变了。
+        try? solid(width: 400, height: 400, color: (0.1, 0.2, 0.9)).write(to: originals[0])
+        let later = Date().addingTimeInterval(120)
+        try? FileManager.default.setAttributes([.modificationDate: later], ofItemAtPath: originals[1].path)
+        _ = batch.switchSession(to: dir)
+        settle()
+        let now = center(preview[0])
+        check(now.b > 180 && now.r < 80, "覆盖保存过的那张：打开场次时预览按现在的文件重做了", "\(now)")
+        check((try? Data(contentsOf: preview[1])) == kept[1], "只是修改时间变了、画面没变的：预览一个字节不变")
+        check(batch.progressText.hasPrefix("1 张照片分析之后改过"), "状态栏说改过几张（只改了时间的不算）", batch.progressText)
+        check(ref(0)?.width == 400 && ref(0)?.height == 400, "拼图里的尺寸跟着换", "\(ref(0)?.width ?? 0)×\(ref(0)?.height ?? 0)")
+        check(batch.items.count == 2 && batch.items.allSatisfy { $0.sharpness == 90 }, "判决、指标照原来的")
+
+        // 开着的时候又改了一张：按导出时先重做、问一次。
+        try? solid(width: 600, height: 400, color: (0.9, 0.8, 0.1)).write(to: originals[1])
+        let out = dir.appendingPathComponent("拼图导出")
+        model.collage.exportOptions.outputPath = out.path
+        model.collage.export()
+        let warned = center(preview[1])
+        check(model.collage.exportConfirm?.contains("分析之后改过") == true && !model.collage.isExporting,
+              "导出前发现原图改过：先问一句，不直接导", model.collage.exportConfirm ?? "没问")
+        check(warned.r > 180 && warned.g > 150 && warned.b < 90, "导出前预览已经换成现在的样子", "\(warned)")
+        model.collage.exportConfirm = nil
+        model.collage.export()
+        check(model.collage.exportConfirm?.contains("分析之后改过") != true, "问过一次、没有再改：不重复问",
+              model.collage.exportConfirm ?? "")
+        model.collage.exportConfirm = nil
+        FileSafetySelfTest.waitUntil { !model.collage.isExporting }
+
+        // 同名换成了别的照片（拍摄时间和分析时记的不一样）：不是修图存回，预览留着分析时那张。
+        let before = try? Data(contentsOf: preview[0])
+        FileSafetySelfTest.datedJPEG(originals[0], time: "2026:05:01 09:00:00", width: 120)
+        _ = batch.switchSession(to: dir)
+        settle()
+        check((try? Data(contentsOf: preview[0])) == before, "同名换了别的照片：预览不换成新照片")
+        check(batch.progressText.contains("换成了别的照片") && !batch.progressText.contains("张照片分析之后改过"),
+              "状态栏说的是换了照片、要重新分析", batch.progressText)
+        model.collage.export()
+        check(model.collage.exportConfirm?.contains("换成了别的照片") == true
+                && model.collage.exportConfirm?.contains("画布已经换成") != true,
+              "导出前照样问一句，不说画布换过了", model.collage.exportConfirm ?? "没问")
+        model.collage.exportConfirm = nil
     }
 
     // MARK: - 小工具
@@ -531,6 +653,69 @@ enum SessionMoveSelfTest {
         let relaunched = BatchStore(dataDir: appDataDir, pythonRoot: appConfig.resolvedPythonRoot(dataDir: appDataDir))
         check(relaunched.sessionDir.lastPathComponent == key(e) && pathsUnder(relaunched, f),
               "重开 app：还是这一场，照片路径在新位置")
+    }
+
+    /// 掉出「最近 15 场」以后改名 / 挪走：靠另存的全量书签找回来（最近场次里已经没有它了）。
+    private static func droppedFromRecents(_ root: URL, batch: BatchStore) {
+        print("== 掉出最近 15 场以后改名：照样找回")
+        let fm = FileManager.default
+        let old = root.appendingPathComponent("婚礼原名")
+        let new = root.appendingPathComponent("婚礼已交付")
+        let gone = root.appendingPathComponent("移除过")
+        let reused = root.appendingPathComponent("固定工作文件夹")
+        FileSafetySelfTest.writeShoot(old, shoot(old))
+        FileSafetySelfTest.writeShoot(gone, shoot(gone))
+        FileSafetySelfTest.writeShoot(reused, shoot(reused))
+        // 固定工作文件夹那一场记上分析时的大小（下面整批换掉内容，要核对得出来）。
+        let layer1URL = appDataDir.appendingPathComponent("sessions/\(key(reused))/layer1_results.json")
+        if var json = (try? Data(contentsOf: layer1URL))
+            .flatMap({ try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }),
+           var rows = json["results"] as? [[String: Any]] {
+            for i in rows.indices {
+                let rel = shoot(reused).first { $0.id == rows[i]["id"] as? String }?.raw ?? ""
+                rows[i]["src_size"] = ImageLoader.FileStamp.of(reused.appendingPathComponent(rel))?.size
+            }
+            json["results"] = rows
+            try? JSONSerialization.data(withJSONObject: json).write(to: layer1URL)
+        }
+        check(batch.switchSession(to: old) && batch.items.count == 3, "打开第一场")
+        batch.setOverride("DSCF0001", .pick)
+        check(batch.switchSession(to: gone), "打开第二场")
+        batch.setOverride("DSCF0002", .pick)
+        if let row = entry(batch, key(gone)) { batch.removeSession(row) }
+        check(batch.switchSession(to: reused), "打开固定工作文件夹")
+        batch.setOverride("DSCF0001", .reject)
+        for i in 0..<16 {
+            let other = root.appendingPathComponent("别的场次\(i)")
+            FileSafetySelfTest.writeShoot(other, [Fake(id: "X\(i)", raw: "X\(i).JPG", jpeg: true)])
+            _ = batch.switchSession(to: other)
+        }
+        check(entry(batch, key(old)) == nil && entry(batch, key(reused)) == nil, "第 16 场以后它们掉出了菜单")
+
+        try? fm.moveItem(at: old, to: new)
+        check(batch.switchSession(to: new), "打开改了名的文件夹")
+        check(batch.sessionDir.lastPathComponent == key(old) && batch.items.count == 3 && pathsUnder(batch, new),
+              "沿用原来那一场（不是空场次），照片路径改到新位置",
+              "\(batch.sessionDir.lastPathComponent) \(batch.items.count)")
+        check(batch.overrides["DSCF0001"] == .pick, "改判还在")
+
+        let goneNew = root.appendingPathComponent("移除过改名")
+        try? fm.moveItem(at: gone, to: goneNew)
+        check(batch.switchSession(to: goneNew) && batch.sessionDir.lastPathComponent == key(gone)
+              && batch.overrides["DSCF0002"] == .pick, "从菜单移除过的（判决还留着）改名以后也找得回")
+
+        // 同一个文件夹清空、装了另一批同名照片、又改了名：书签解析到的还是它，可照片对不上，不认。
+        for photo in shoot(reused) {
+            let url = reused.appendingPathComponent(photo.raw)
+            var data = (try? Data(contentsOf: url)) ?? Data()
+            data.append(Data(repeating: 0, count: 4096))
+            try? data.write(to: url)
+        }
+        let reusedNew = root.appendingPathComponent("固定工作文件夹改名")
+        try? fm.moveItem(at: reused, to: reusedNew)
+        check(batch.switchSession(to: reusedNew) && batch.sessionDir.lastPathComponent == key(reusedNew)
+              && batch.items.isEmpty, "里面换了一批照片的不认，是新的一场",
+              "\(batch.sessionDir.lastPathComponent) \(batch.items.count)")
     }
 
     /// manifest 里只记了 id 的那一份（photos_without_results：取消时没轮到、解码失败的）也跟着换根：靠 id 记忆才叫

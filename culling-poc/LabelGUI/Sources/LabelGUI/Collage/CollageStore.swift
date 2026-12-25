@@ -31,6 +31,8 @@ final class CollageStore: ObservableObject {
         var geometry: (page: Int, value: CollageLayout.Geometry)?
         /// waiting：这一份是按普通取景算的那几格的照片（封面取景、人物挡字，蒙版那时还没算好）。
         var badges: (key: BadgeKey, value: [[Int]: CollageCanvasBadge], waiting: [CollagePhotoRef])?
+        /// 正文放不下的文字图层（和 badges 一起算）。
+        var overflowItems: Set<UUID> = []
         /// 和现在一模一样的那几个方案的 id（nil = 还没算）。
         var currentVariants: Set<String>?
     }
@@ -280,7 +282,21 @@ final class CollageStore: ObservableObject {
         return gb < 32 ? 2 : 3
     }
 
-    @Published var exportOptions = ExportOptions() { didSet { scheduleStateSave() } }
+    @Published var exportOptions = ExportOptions() {
+        didSet {
+            scheduleStateSave()
+            if !restoringExportFolder, oldValue.outputPath != exportOptions.outputPath {
+                rememberExportFolder(exportOptions.outputPath)
+            }
+        }
+    }
+    /// 导出目录按场次记（优化分析第二轮 15）：以前全局只记一个，给 B 客户导出默认进 A 客户的文件夹。
+    /// 升级前全局记着的那个：原样留在 state.json（老版本照样读得到），新版里导成过一次就不再用它。
+    private var legacyOutputPath: String?
+    private var legacyOutputRetired = false
+    private var restoringExportFolder = false
+    /// 这一场选过导出目录没有（选了「用默认」也算）。
+    private var sessionHasExportFolder = false
     /// 导出的文件名（不带扩展名）；空 = 导出那一刻的时间，精确到秒。每次导出自己填，不存盘。
     @Published var exportName = ""
     @Published private(set) var isExporting = false
@@ -331,6 +347,7 @@ final class CollageStore: ObservableObject {
     private var stateSaveTask: Task<Void, Never>?
     private var terminateObserver: NSObjectProtocol?
     private var analysisObserver: NSObjectProtocol?
+    private var sourceObserver: NSObjectProtocol?
     /// 批量页（attach 时给）：托盘里批量页照片的判决、场、名次跟着它刷新；一键成套从它拿这一场的全部照片
     /// （印样要废片和整场的帧）。弱引用：两边都是整个 app 一份。
     private(set) weak var batch: BatchStore?
@@ -352,9 +369,38 @@ final class CollageStore: ObservableObject {
         // 重新分析、重新判（VLM 复审、调阈值之后重载）：托盘里的判决、场、名次跟着换（只认同一个场次）。
         analysisObserver = NotificationCenter.default.addObserver(
             forName: .analysisDidFinish, object: nil, queue: .main
-        ) { [weak self] _ in
-            MainActor.assumeIsolated { self?.refreshFromBatch() }
+        ) { [weak self] note in
+            // 重新分析重写过的预览（stalePaths）：解过的旧图也要丢掉，画布不然还是旧的。
+            let rewritten = note.userInfo?["stalePaths"] as? [String] ?? []
+            MainActor.assumeIsolated {
+                self?.refreshFromBatch()
+                self?.sourcesReplaced(rewritten)
+            }
         }
+        // 原图被覆盖保存过、预览刚重做（SourceRefresh）：丢掉旧图重画。
+        sourceObserver = NotificationCenter.default.addObserver(
+            forName: .sourcesReplaced, object: nil, queue: .main
+        ) { [weak self] note in
+            let paths = note.userInfo?["paths"] as? [String] ?? []
+            MainActor.assumeIsolated { self?.sourcesReplaced(paths) }
+        }
+    }
+
+    /// 这几个文件（预览、原图）换过内容：解过的图、算过的路人信息和取景决定都丢掉，尺寸跟着批量页记的换，重画。
+    private func sourcesReplaced(_ paths: [String]) {
+        let gone = Set(paths)
+        let touched = project.photos.filter { gone.contains($0.path) }
+        guard !touched.isEmpty else { return }
+        CollageImages.cache.removeAllObjects()
+        CollageCover.purge()
+        CollageMasks.purgeMemory()
+        CollageVision.forget(Array(gone))
+        refreshFromBatch()
+        for p in touched { hints.removeValue(forKey: p.id) }
+        computeHints(for: project.photos)
+        hintsVersion += 1
+        setNeedsRender()
+        schedulePageThumbs()
     }
 
     // MARK: - 派生
@@ -550,6 +596,7 @@ final class CollageStore: ObservableObject {
         // 主体蒙版跟着工程放（场次目录 / 拼图资料目录下的 collage_masks/）。
         CollageMasks.setDirectory(newURL.deletingLastPathComponent().appendingPathComponent("collage_masks"))
         self.photoDir = photoDir
+        restoreExportFolder()
         sessionToken = UUID()
         // 上一场选的「当前跨页 / 自定义」不带到这一场（优化分析 A7）：跨页号对不上，按 ⌘E 以为导整本、实际只写一页。
         exportRange = .all
@@ -651,13 +698,18 @@ final class CollageStore: ObservableObject {
                     changed = true
                 }
             }
-            // 方案里存着自己那份照片（不在托盘里的也有）：只跟上文件路径（照片文件夹挪过，审查 S04），别的照存时的样子。
+            // 方案里存着自己那份照片（不在托盘里的也有）：只跟上文件路径（照片文件夹挪过，审查 S04）和换过原图的尺寸，
+            // 别的照存时的样子。
             for v in out.variants.indices {
                 for j in out.variants[v].project.photos.indices {
                     let ref = out.variants[v].project.photos[j]
                     guard let item = batch.item(withID: ref.id), ref.previewPath != nil else { continue }
                     var moved = ref
                     CollageBridge.followPaths(&moved, of: item)
+                    if let size = facts.sizes[ref.id] {
+                        moved.width = Int(size.width)
+                        moved.height = Int(size.height)
+                    }
                     if moved != ref {
                         out.variants[v].project.photos[j] = moved
                         changed = true
@@ -1743,6 +1795,17 @@ final class CollageStore: ObservableObject {
                 return
             }
             end = .landed
+            // 出一期、按卷出印样落下来是单张：整本相册先存成方案，切回相册照原来的册子画布。
+            var keptNote: String?
+            if generated.mode != .album, self.isAlbum {
+                let spreads = self.project.pages.count
+                let albumCanvas = self.project.canvas
+                let kept = self.keepAlbumBeforeReplacing()
+                keptNote = self.keptAlbumNote(kept, spreads: spreads)
+                if case .saved = kept { self.activeVariantID = nil }
+                generated.variants = self.project.variants
+                generated.albumCanvas = albumCanvas
+            }
             self.pushUndo()
             if generated.watermark != self.project.watermark { self.watermarkRevision += 1 }
             self.project = generated
@@ -1764,8 +1827,9 @@ final class CollageStore: ObservableObject {
             self.computeHints(for: generated.photos)
             let unit = generated.mode == .album ? "个跨页" : "页"
             let cover = coverStep > 0 ? CollageStyleFashion.coverPhotoID(generated) : nil
-            self.setNotice(cover.map { "「换封面」：封面换成 \($0)（不满意可以撤销）" }
-                           ?? "「\(kit.name)」：\(generated.pages.count) \(unit)（不满意可以撤销）")
+            self.setNotice((cover.map { "「换封面」：封面换成 \($0)（不满意可以撤销）" }
+                            ?? "「\(kit.name)」：\(generated.pages.count) \(unit)（不满意可以撤销）")
+                           + (keptNote.map { "。" + $0 } ?? ""))
         }
     }
 
@@ -2908,6 +2972,7 @@ final class CollageStore: ObservableObject {
         if let cached = derived.badges, cached.key == key, !cached.waiting.contains(where: CollageMasks.isSettled) {
             return cached.value
         }
+        derived.overflowItems = textItemOverflows()
         var out: [[Int]: CollageCanvasBadge] = [:]
         var waiting: [CollagePhotoRef] = []
         let isPrint = project.canvas.isPrint
@@ -2927,10 +2992,52 @@ final class CollageStore: ObservableObject {
             if isPrint, let up = upscale(for: frame, waitForMask: AppRuntime.headless), up > Self.upscaleLimit {
                 badge.upscale = up
             }
+            badge.textOverflow = bodyOverflows(frame)
             if !badge.isEmpty { out[frame.path] = badge }
         }
         derived.badges = (key, out, waiting)
         return out
+    }
+
+    /// 正文放不下的文字图层（画布上标角标）；先调 canvasBadges() 再取。
+    var overflowingItems: Set<UUID> { derived.overflowItems }
+
+    /// 这一页占位符的值（和渲染器同一套：页级色调换进样式）。
+    private func pageTextVariables(_ page: CollagePage) -> [String: String] {
+        CollageTypeset.variables(project: CollageLooks.project(project, page: page), root: page.root, photos: photoMap,
+                                 pagePhotoIDs: page.photoIDs, pageID: page.id)
+    }
+
+    /// 这一格的正文放不下（导出前检查拦的同一件事）：文字格、照片上压的字。
+    private func bodyOverflows(_ frame: CollageLayout.Frame) -> Bool {
+        let cell = frame.cell
+        guard let page else { return false }
+        if cell.kind == .text, let text = cell.text, text.body != nil {
+            let canvas = project.canvas
+            let trim = CGRect(x: 0, y: 0, width: canvas.width, height: canvas.height)
+            let safe = CGFloat(canvas.safe)
+            let rect = frame.rect.cgRect
+            let area = safe > 0 ? CollageRender.insetFromTrim(rect, trim: trim, by: safe) : rect
+            return CollageTypeset.bodyOverflows(text, in: area, short: canvas.shortSide, vars: pageTextVariables(page))
+        }
+        guard cell.overlays.contains(where: { $0.text.body != nil }) else { return false }
+        let vars = overlayVariables(at: frame.path)
+        return overlayPlacements(for: frame).compactMap { $0 }.contains {
+            CollageTypeset.bodyOverflows($0.text, in: $0.rect, short: $0.short, vars: vars, fitted: true)
+        }
+    }
+
+    private func textItemOverflows() -> Set<UUID> {
+        guard let page else { return [] }
+        let texts = items.filter { $0.kind == .text && $0.text?.body != nil }
+        guard !texts.isEmpty else { return [] }
+        let canvas = project.canvas
+        let vars = pageTextVariables(page)
+        return Set(texts.filter { item in
+            guard let text = item.text else { return false }
+            return CollageTypeset.bodyOverflows(text, in: CollageItems.localRect(item, canvas: canvas),
+                                                short: canvas.shortSide, vars: vars)
+        }.map(\.id))
     }
 
     /// 全部页里放大超过 limit 的照片（网格格子 + 散落相纸），倍数大的在前。
@@ -3216,17 +3323,63 @@ final class CollageStore: ObservableObject {
 
     // MARK: - 相册
 
+    // MARK: 整本相册换掉之前先存一份（优化分析第二轮 7）
+
+    private enum KeptAlbum {
+        case none
+        case saved(String)
+        case full
+    }
+
+    /// 要把多于一个跨页的相册换掉（切回单张、出一期、按卷出印样）：先存成一个方案（现在这一版已经是某个方案就不用再存）。
+    private func keepAlbumBeforeReplacing() -> KeptAlbum {
+        guard isAlbum, project.pages.count > 1 else { return .none }
+        if let id = currentVariantID, let same = project.variants.first(where: { $0.id == id }) { return .saved(same.name) }
+        let base = "相册 \(project.pages.count) 跨页"
+        let taken = Set(project.variants.map(\.name))
+        let name = (2...).lazy.map { "\(base)（\($0)）" }.first { !taken.contains($0) } ?? base
+        switch saveVariant(name: taken.contains(base) ? name : base) {
+        case .saved(let variant), .same(let variant): return .saved(variant.name)
+        case .full: return .full
+        case .empty, .solving: return .none
+        }
+    }
+
+    /// 换掉整本以后的那半句提示；nil = 没什么可说。
+    private func keptAlbumNote(_ kept: KeptAlbum, spreads: Int) -> String? {
+        switch kept {
+        case .none: return nil
+        case .saved(let name): return "整本相册（\(spreads) 个跨页）在方案「\(name)」里，方案栏点它切回来"
+        case .full: return "方案满了（\(Self.maxVariants) 个），整本相册没存成方案：要找回来按 ⌘Z"
+        }
+    }
+
+    /// 方案满了、又要换掉多于一个跨页的相册时界面先问的那句话；nil = 不用问。命令行、MCP 不问（照样能撤销）。
+    var albumReplaceConfirmation: String? {
+        guard isAlbum, project.pages.count > 1, currentVariantID == nil, project.variants.count >= Self.maxVariants else {
+            return nil
+        }
+        return "方案已经有 \(Self.maxVariants) 个，存不下这本 \(project.pages.count) 个跨页的相册了。换掉以后只能靠 ⌘Z 找回来"
+            + "（关掉 app 就找不回了）；也可以先在方案栏删掉几个再来"
+    }
+
     func setMode(_ mode: CollageMode) {
         guard mode != project.mode else { return }
         cancelPendingSolve()
+        let spreads = project.pages.count
+        let kept = mode == .single ? keepAlbumBeforeReplacing() : .none
         pushUndo()
         let oldCanvas = project.canvas
-        // 相册切回单张：只留当前这个跨页（单张一页一张画布），留了第几个、原来几个 —— 提示一句（撤销找得回来）。
+        // 相册切回单张：只留当前这个跨页（单张一页一张画布），留了第几个、原来几个 —— 提示一句（整本存成方案了）。
         var trimmed: (kept: Int, of: Int)?
         project.mode = mode
         if mode == .album {
-            if project.canvas.seams != .fold { project.canvas = CollageCanvas.albums[0] }
+            if project.canvas.seams != .fold {
+                // 上次是从哪种册子切出去的就回哪种（印厂规格跟着画布），没记过才用默认的。
+                project.canvas = project.albumCanvas.flatMap { $0.seams == .fold ? $0 : nil } ?? CollageCanvas.albums[0]
+            }
         } else if project.canvas.seams == .fold {
+            project.albumCanvas = project.canvas
             project.canvas = CollageCanvas.social[0]
             if project.pages.count > 1 {
                 let kept = min(pageIndex, project.pages.count - 1)
@@ -3247,7 +3400,13 @@ final class CollageStore: ObservableObject {
             scatter(photoIDs: page.photoIDs, spec: page.scatter ?? CollageScatterSpec(), recordUndo: false)
         }
         if let trimmed {
-            setNotice("切回单张：只留了第 \(trimmed.kept) 个跨页（原来 \(trimmed.of) 个），别的跨页撤销可以找回")
+            // 方案还是那本相册的：别在方案栏上标「改过」，免得拿这张单页把它覆盖了。
+            if case .saved = kept { activeVariantID = nil }
+            setNotice("切回单张：只留了第 \(trimmed.kept) 个跨页（原来 \(trimmed.of) 个）。"
+                      + (keptAlbumNote(kept, spreads: spreads) ?? "别的跨页撤销可以找回"))
+        } else if mode == .album, project.pages.count == 1,
+                  let album = project.variants.last(where: { $0.project.mode == .album && $0.project.pages.count > 1 }) {
+            setNotice("原来那本 \(album.project.pages.count) 个跨页的在方案「\(album.name)」里，点它切回来")
         }
     }
 
@@ -4670,6 +4829,58 @@ final class CollageStore: ObservableObject {
         exportOptions.outputPath.map { URL(fileURLWithPath: $0) } ?? defaultOutputFolder
     }
 
+    // MARK: 导出目录按场次记
+
+    private struct SessionExportFolder: Codable { var folder: String }
+
+    /// 场次目录里的 collage_export.json（没打开文件夹的那份在拼图资料目录）。"" = 这一场选了「用默认」。
+    private var exportFolderFile: URL {
+        (projectURL ?? stateDir.appendingPathComponent("scratch.json")).deletingLastPathComponent()
+            .appendingPathComponent("collage_export.json")
+    }
+
+    private func rememberExportFolder(_ path: String?) {
+        sessionHasExportFolder = true
+        guard let data = try? JSONEncoder().encode(SessionExportFolder(folder: path ?? "")) else { return }
+        try? data.write(to: exportFolderFile, options: .atomic)
+    }
+
+    /// 换了场次：这一场选过的照旧；没选过的用自己的默认目录 —— 只有升级前记着的那个本来就在这一场的照片文件夹里
+    /// 时接着用它（没打开文件夹的那份还没导成过时也照旧）。
+    private func restoreExportFolder() {
+        let remembered = (try? Data(contentsOf: exportFolderFile))
+            .flatMap { try? JSONDecoder().decode(SessionExportFolder.self, from: $0) }?.folder
+        sessionHasExportFolder = remembered != nil
+        let path: String?
+        if let remembered {
+            path = remembered.isEmpty ? nil : remembered
+        } else if let legacy = legacyOutputPath,
+                  photoDir.map({ ExportFolderGuard.isInside(legacy, $0) }) ?? !legacyOutputRetired {
+            path = legacy
+        } else {
+            path = nil
+        }
+        guard exportOptions.outputPath != path else { return }
+        restoringExportFolder = true
+        exportOptions.outputPath = path
+        restoringExportFolder = false
+    }
+
+    /// 升级前全局记着的导出目录：这一场还没选过、现在又不是导到那儿，导出页提一句，免得找不到以前导的东西。
+    var legacyExportHint: URL? {
+        guard !legacyOutputRetired, !sessionHasExportFolder, let legacy = legacyOutputPath,
+              legacy != outputFolder?.path, FileManager.default.fileExists(atPath: legacy) else { return nil }
+        return URL(fileURLWithPath: legacy)
+    }
+
+    /// 导成过一次：这一场记下现在用的目录，升级前那个目录的过渡到此为止。
+    private func retireLegacyExportFolder() {
+        guard !legacyOutputRetired, legacyOutputPath != nil else { return }
+        if !sessionHasExportFolder { rememberExportFolder(exportOptions.outputPath) }
+        legacyOutputRetired = true
+        scheduleStateSave()
+    }
+
     var exportBlockedReason: String? {
         if isExporting { return "正在导出" }
         if project.pages.isEmpty { return "还没有版式" }
@@ -4716,14 +4927,21 @@ final class CollageStore: ObservableObject {
         guard exportBlockedReason == nil, case .success(let only) = exportPageSelection else { return }
         let spine = estimatedSpineKey
         if !confirmed {
+            // 分析之后改过原图的（修图存回）：先按现在的文件重做预览、画布换成现在的样子，让人看一眼再导（只问这一次）。
+            let refreshed = refreshSources(project, pages: only)
+            let replaced = SourceRefresh.notice(refreshed)
             // 胶装：字压进中缝带是「拦」（优化分析 A6），要排一遍字才知道在哪（每页低清一遍、不解码照片）；平铺、单张
-            // 照旧只算不用排字的那几样（字的事都是提醒，导出完那句后面带一句条数）。
+            // 照旧只算不用排字的那几样（字的事都是提醒，导出完那句后面带一句条数）。正文放不下两种都拦（只排带正文的页）。
             let canvas = project.canvas
             let glued = isAlbum && canvas.seams == .fold && canvas.binding == .glued
-            if let ask = Self.exportConfirmation(preflight(texts: glued), project: project, pages: only,
-                                                 askEstimatedSpine: spine != estimatedSpineAsked) {
-                exportConfirmTitle = ask.title
-                exportConfirm = ask.message
+            let ask = Self.exportConfirmation(preflight(texts: glued), project: project, pages: only,
+                                              askEstimatedSpine: spine != estimatedSpineAsked)
+            if ask != nil || replaced != nil {
+                exportConfirmTitle = ask?.title ?? "有照片分析之后改过，仍要导出吗？"
+                let advice = refreshed.others.isEmpty ? "。画布已经换成现在的样子，看一眼取景再导。"
+                    : "。导出读的是盘上现在的文件，和画布上看到的不一定是同一张。"
+                exportConfirm = [replaced.map { $0 + advice }, ask?.message]
+                    .compactMap { $0 }.joined(separator: "\n\n")
                 return
             }
         } else if only == nil {
@@ -4737,6 +4955,41 @@ final class CollageStore: ObservableObject {
             guard let self, only != nil, outcome.failure == nil, !outcome.cancelled else { return }
             self.exportRange = .all
         }
+    }
+
+    /// 这个拼图工程所在的场次目录（layer1 的指纹、换过原图的记录在里面）。
+    private var projectSessionDir: URL? { projectURL?.deletingLastPathComponent() }
+
+    /// 这次要导的照片里分析之后改过原图的：重做预览、画布换成现在的样子（SourceRefresh）。pages = nil 是全部（带封面）。
+    @discardableResult
+    func refreshSources(_ target: CollageProject, pages only: [Int]?) -> SourceRefresh.Outcome {
+        guard let dir = projectSessionDir else { return SourceRefresh.Outcome() }
+        let pages = only.map { $0.compactMap { target.pages.indices.contains($0) ? target.pages[$0] : nil } }
+            ?? target.pages
+        var used = Set(pages.flatMap(\.photoIDs))
+        if only == nil, let cover = target.bookCover { used.formUnion(cover.photoIDs) }
+        let photos = target.photos.filter { used.contains($0.id) }.compactMap { ref in
+            ref.previewPath.map { SourceRefresh.Photo(id: ref.id, source: ref.path, preview: $0) }
+        }
+        let outcome = SourceRefresh.run(photos, sessionDir: dir)
+        SourceRefresh.announce(outcome)
+        // 后台那一遍刚做完、通知还没轮到时，尺寸也要在导出前换上（没换过原图的场次一步都不多走）。
+        if !SourceRefresh.sizes(in: dir).isEmpty { refreshFromBatch() }
+        return outcome
+    }
+
+    /// 换过原图的照片按现在的尺寸（AI 导的是它自己拿着的那一份工程）。
+    private func withCurrentSizes(_ target: CollageProject) -> CollageProject {
+        guard let dir = projectSessionDir else { return target }
+        let sizes = SourceRefresh.sizes(in: dir)
+        guard !sizes.isEmpty else { return target }
+        var out = target
+        for i in out.photos.indices where out.photos[i].previewPath != nil {
+            guard let size = sizes[out.photos[i].id] else { continue }
+            out.photos[i].width = Int(size.width)
+            out.photos[i].height = Int(size.height)
+        }
+        return out
     }
 
     /// 封面的书脊宽还是估的时，「问过了」记的是哪一版：封面 id、几个跨页、估算用的纸厚板厚。不是估的 / 没有封面 = nil。
@@ -4808,7 +5061,7 @@ final class CollageStore: ObservableObject {
     /// pages：只导这几页（从 0 起；「导出 ▾」的范围）。nil = 全部。部分导出只写那几张跨页图、不出印刷 PDF（缺页的 PDF
     /// 不能拿去印，和 pdfSkippedNote 同一个道理），文件名里的序号还是原来的跨页号。
     @discardableResult
-    func startExport(project snapshot: CollageProject, options: ExportOptions, name: String, reveal: Bool,
+    func startExport(project original: CollageProject, options: ExportOptions, name: String, reveal: Bool,
                      pages only: [Int]? = nil,
                      done: (@MainActor (ExportOutcome) -> Void)? = nil) -> String? {
         func refuse(_ why: String, folder: URL? = nil) -> String {
@@ -4816,7 +5069,10 @@ final class CollageStore: ObservableObject {
             return why
         }
         if isExporting { return refuse("正在导出") }
-        if snapshot.pages.isEmpty { return refuse("还没有版式") }
+        if original.pages.isEmpty { return refuse("还没有版式") }
+        // 分析之后改过原图的：AI、命令行不经过 export() 那一问，这里照样重做预览、按现在的尺寸导，结果里说一句。
+        let replaced = SourceRefresh.notice(refreshSources(original, pages: only))
+        let snapshot = withCurrentSizes(original)
         // 范围里越界的页丢掉、去重排好；选的正好是全部 = 全部。
         let picked = only.map { Array(Set($0.filter { snapshot.pages.indices.contains($0) })).sorted() }
         if let picked, picked.isEmpty { return refuse("没有要导的跨页（范围里的跨页号都不在这本里）") }
@@ -5052,6 +5308,8 @@ final class CollageStore: ObservableObject {
                 let head = degraded > 0 ? "导出了，但有 \(degraded) 张照片用的不是原图（见提示）" : "导出完成"
                 let remind = reminders > 0 ? "；导出前检查还有 \(reminders) 条提醒（导出 ▾ 里看）" : ""
                 self.progressText = "\(head)\(clean)\(partial) → \(main)" + (files.count > 1 ? "（共 \(files.count) 个文件）" : "") + remind
+                    + (replaced.map { "；" + $0 } ?? "")
+                self.retireLegacyExportFolder()
                 if reveal { AppRuntime.revealInFinder(files.map { folder.appendingPathComponent($0) }) }
             }
             if let warning = Self.exportWarning(missing: missing, lowRes: lowRes, signatureLost: signatureLost,
@@ -5626,6 +5884,8 @@ final class CollageStore: ObservableObject {
         var layoutStyle: LayoutStyle = .grid
         /// 「存成规格…」的印厂规格；没有 = nil（不写这个键，没存过规格的 state.json 和以前一样）。
         var printSpecs: [CollagePrintSpec]?
+        /// `export.outputPath`（升级前全局记的导出目录）不再用了 = true；没有 = 不写这个键。
+        var outputPathRetired: Bool?
 
         init() {}
 
@@ -5636,6 +5896,7 @@ final class CollageStore: ObservableObject {
             canvas = (try? c.decodeIfPresent(CollageCanvas.self, forKey: .canvas)) ?? nil ?? CollageCanvas()
             export = (try? c.decodeIfPresent(ExportOptions.self, forKey: .export)) ?? nil ?? ExportOptions()
             layoutStyle = (try? c.decodeIfPresent(LayoutStyle.self, forKey: .layoutStyle)) ?? nil ?? .grid
+            outputPathRetired = (try? c.decodeIfPresent(Bool.self, forKey: .outputPathRetired)) ?? nil
             // 哪一条坏了只丢它自己。
             printSpecs = ((try? c.decodeIfPresent([CollageLossy<CollagePrintSpec>].self, forKey: .printSpecs)) ?? nil)?
                 .compactMap(\.value)
@@ -5667,7 +5928,12 @@ final class CollageStore: ObservableObject {
         }
         defaultStyle = state.style
         defaultCanvas = state.canvas
+        legacyOutputPath = state.export.outputPath
+        legacyOutputRetired = state.outputPathRetired ?? false
+        restoringExportFolder = true
         exportOptions = state.export
+        if legacyOutputRetired { exportOptions.outputPath = nil }
+        restoringExportFolder = false
         layoutStyle = state.layoutStyle
         var seenSpecs = Set<String>()
         userPrintSpecs = (state.printSpecs ?? []).filter { seenSpecs.insert($0.name).inserted }
@@ -5699,6 +5965,9 @@ final class CollageStore: ObservableObject {
         state.style = defaultStyle
         state.canvas = defaultCanvas
         state.export = exportOptions
+        // 全局这一项只留升级前的值（按场次记的在各场次目录里）。
+        state.export.outputPath = legacyOutputPath
+        state.outputPathRetired = legacyOutputRetired ? true : nil
         state.layoutStyle = layoutStyle
         state.printSpecs = userPrintSpecs.isEmpty ? nil : userPrintSpecs
         do {

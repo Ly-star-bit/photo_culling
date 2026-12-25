@@ -24,6 +24,10 @@ Scripts/selftests.sh 里跑）；这里验它们在命令行出口上确实接�
 8. --export-jpeg --save-preset 存导出预设（数据目录的 delivery/jpeg_presets.json，不导出）；--sets 一次导出几套（GP-09）：
    每套进 --dest 下以预设名命名的子文件夹（/ 去掉、只差大小写的另起 -2），每套按自己的尺寸 / 去 GPS，
    交付对照每套记一条，全部成功在访达里选中外面那层；没存过的预设名退出码 1。
+9. 相机设 Adobe RGB 直出的 JPG（不嵌 ICC、EXIF ColorSpace 0xFFFF + 互通索引 R03）：默认导出（保留色彩、原尺寸）嵌
+   Adobe RGB 的 ICC（以前标成 sRGB、发灰），水印成品真转换到 sRGB；sRGB 的、只写 0xFFFF 没有 R03 的照旧。
+10. 签名图水印开着、记着的 PNG 现在读不到：--watermark-batch 退出码 1、一张不导、说是哪张，路径不忘（以前忘掉路径、
+    只带文字照导）；文件回来了照常导；开关关着时不管它。
 
 每条命令都带临时 LABELGUI_DATA_DIR、LABELGUI_NO_GUI=1。CI 里在 test-bridge 那台 runner 上跑（和 build 里的 MCP 冒烟
 不在同一台机器上，不用再排在它后面，见 release.yml）。
@@ -131,6 +135,11 @@ def synth_session(label, n, **exif):
         shutil.copy(q["raw_path"], os.path.join(sdir, "previews", q["id"] + ".jpg"))
     ids = {q["id"] for q in rows}
     json.dump({"photo_dir": photos, "photos": rows}, open(os.path.join(sdir, "manifest.json"), "w"), ensure_ascii=False)
+    # 写 XMP 前会核对文件还是不是分析过的那一个：大小、修改时间记成合成图自己的（fixture 里是真照片的）。
+    stamps = {q["id"]: os.stat(q["raw_path"]) for q in rows}
+    for r in l1["results"]:
+        if r["id"] in ids:
+            r.update(src_size=stamps[r["id"]].st_size, src_mtime=stamps[r["id"]].st_mtime)
     json.dump(dict(l1, results=[r for r in l1["results"] if r["id"] in ids]),
               open(os.path.join(sdir, "layer1_results.json"), "w"), ensure_ascii=False)
     return photos, data, [q["id"] for q in rows]
@@ -609,6 +618,112 @@ def sets_section():
     check(r.returncode == 1 and "没有叫「没存过的」的导出预设" in r.stdout, f"没存过的预设名：退出码 1、说清楚（{r.stdout.strip()[-100:]!r}）")
 
 
+# ---------------------------------------------------------------- 9. 相机 Adobe RGB 直出
+
+def camera_jpeg(path, rgb, color_space, interop):
+    """纯色 JPEG，没嵌 ICC，EXIF 照相机写的样子。"""
+    bmp = os.path.join(WORK, "tmp-camera.bmp")
+    tmp = os.path.join(WORK, "tmp-camera.jpg")
+    sj.bmp_flat(bmp, 900, 600, rgb)
+    sj.to_jpeg(bmp, tmp, quality=100)
+    data = sj.with_exif(sj.without_icc(open(tmp, "rb").read()), color_space=color_space, interop=interop)
+    os.unlink(bmp)
+    os.unlink(tmp)
+    with open(path, "wb") as f:
+        f.write(data)
+
+
+def profile_of(path):
+    r = subprocess.run(["sips", "-g", "profile", path], capture_output=True, text=True)
+    m = re.search(r"profile: (.+)$", r.stdout, re.M)
+    return m.group(1).strip() if m else ""
+
+
+def center_rgb(path):
+    bmp = os.path.join(WORK, "tmp-probe.bmp")
+    sj.to_bmp(path, bmp)
+    w, h, pixel = sj.read_bmp(bmp)
+    os.unlink(bmp)
+    return pixel(w // 2, h // 2)
+
+
+def camera_color_section():
+    print("9. 相机设 Adobe RGB 直出的 JPG（不嵌 ICC、EXIF 0xFFFF + R03）：导出保色彩要嵌 Adobe RGB，转 sRGB 要真转换")
+    photos, data, ids = synth_session("adobe", 3)
+    adobe, plain, unmarked = (os.path.join(photos, i + ".JPG") for i in ids)
+    color = (120, 160, 110)  # 按 Adobe RGB 认、转到 sRGB 是 (98, 161, 108) 左右：红色明显变小、又没出色域
+    camera_jpeg(adobe, color, 0xFFFF, "R03")
+    camera_jpeg(plain, color, 1, "R98")
+    camera_jpeg(unmarked, color, 0xFFFF, None)  # 只写了「未校准」、没有 R03：不当 Adobe RGB
+    check(all("ICC_PROFILE" not in open(p, "rb").read().decode("latin-1") for p in (adobe, plain, unmarked)),
+          "前提：三张合成原片都没嵌 ICC")
+    dest = os.path.join(WORK, "adobe-keep")
+    r = run(["--export-jpeg", photos, "--dest", dest, "--ids", ",".join(ids)], data)
+    out = {i: os.path.join(dest, i + ".jpg") for i in ids}
+    if not check(r.returncode == 0 and all(os.path.isfile(p) for p in out.values()),
+                 f"前提：默认导出（保留色彩、原尺寸）3 张（{(r.stdout + r.stderr).strip()[-160:]!r}）"):
+        return
+    profiles = [profile_of(out[i]) for i in ids]
+    check("Adobe RGB" in profiles[0], f"相机 Adobe RGB 那张：输出嵌的是 Adobe RGB（{profiles[0]!r}）")
+    check(all("sRGB" in p for p in profiles[1:]), f"sRGB 的、没写 R03 的照旧 sRGB（{profiles[1:]}）")
+    wm = os.path.join(WORK, "adobe-wm.jpg")
+    wm_plain = os.path.join(WORK, "plain-wm.jpg")
+    cfg = json.dumps({"exifText": {"enabled": True, "template": " "}})
+    ok = all(run(["--watermark", src, dst, "--config", cfg], fresh_data("wm-adobe")).returncode == 0
+             for src, dst in ((adobe, wm), (plain, wm_plain)))
+    if check(ok, "前提：两张各打一次水印"):
+        a, b = center_rgb(wm), center_rgb(wm_plain)
+        check(b[0] - a[0] >= 15 and max(abs(x - y) for x, y in zip(b, color)) <= 3,
+              f"水印成品（sRGB）：Adobe RGB 那张真转换过（{a}，sRGB 那张 {b}）")
+        # sips 读带 ICC 的图会转到 sRGB：保留色彩那张（只换了标签）转过来应该和水印成品一个颜色。
+        kept = center_rgb(out[ids[0]])
+        check(max(abs(x - y) for x, y in zip(kept, a)) <= 3, f"保留色彩那张按自己的 ICC 读出来和水印成品一个颜色（{kept}）")
+        # 成品是 sRGB：再当原片打一次，颜色不能再变（不能被当成 Adobe RGB 又转一遍）。
+        again = os.path.join(WORK, "adobe-wm-again.jpg")
+        r = run(["--watermark", wm, again, "--config", cfg], fresh_data("wm-adobe"))
+        check(r.returncode == 0 and max(abs(x - y) for x, y in zip(center_rgb(again), a)) <= 3,
+              f"水印成品再打一次水印颜色不变（{center_rgb(again)} 对 {a}）")
+
+
+# ---------------------------------------------------------------- 10. 签名图读不到
+
+def signature_section():
+    print("10. 签名图开着却读不到（外置盘没挂上）：批量导出拦下、路径不忘")
+    photos, data, ids = synth_session("sig", 2)
+    out = os.path.join(WORK, "sig-out")
+    drive = os.path.join(WORK, "sig-drive")  # 模拟还没挂上的盘
+    sig = os.path.join(drive, "签名.png")
+    state = os.path.join(data, "watermark", "state.json")
+    os.makedirs(os.path.dirname(state), exist_ok=True)
+    with open(state, "w", encoding="utf-8") as f:
+        json.dump({"config": {"signatureEnabled": True, "exifText": {"enabled": True}}, "signaturePath": sig}, f)
+    r = run(["--watermark-batch", photos, out], data)
+    made = sorted(os.listdir(out)) if os.path.isdir(out) else []
+    said = (r.stdout + r.stderr).strip()
+    check(r.returncode != 0 and not made and "签名图「签名.png」读不到" in said,
+          f"读不到：退出码 1、一张不导、说是哪张（退出码 {r.returncode}，写了 {made}，{said[-160:]!r}）")
+    saved = json.load(open(state, encoding="utf-8")).get("signaturePath")
+    check(saved == sig, f"路径还记着（{saved!r}）")
+    os.makedirs(drive)
+    bmp = os.path.join(WORK, "tmp-sig.bmp")
+    sj.bmp_flat(bmp, 200, 80, (255, 255, 255))
+    subprocess.run(["sips", "-s", "format", "png", bmp, "--out", sig], capture_output=True, check=True)
+    os.unlink(bmp)
+    r = run(["--watermark-batch", photos, out], data)
+    made = sorted(os.listdir(out)) if os.path.isdir(out) else []
+    check(r.returncode == 0 and len(made) == 2, f"盘挂上以后照常导 2 张（退出码 {r.returncode}，{made}）")
+    saved = json.load(open(state, encoding="utf-8")).get("signaturePath")
+    check(saved == sig, f"导完存的设置里还是这张签名（{saved!r}）")
+    # 签名图水印关着：读不读得到都无所谓
+    shutil.rmtree(drive)
+    cfg = json.load(open(state, encoding="utf-8"))
+    cfg["config"]["signatureEnabled"] = False
+    with open(state, "w", encoding="utf-8") as f:
+        json.dump(cfg, f)
+    r = run(["--watermark-batch", photos, os.path.join(WORK, "sig-off")], data)
+    check(r.returncode == 0, f"「签名图水印」关着时读不到也照常导（退出码 {r.returncode}，{r.stdout.strip()[-100:]!r}）")
+
+
 try:
     same_file_section()
     batch_section()
@@ -618,6 +733,8 @@ try:
     watermark_failure_section()
     scope_section()
     sets_section()
+    camera_color_section()
+    signature_section()
     if not REAL_BEFORE:
         check(not os.path.exists(REAL_DATA), f"跑之前没有 {REAL_DATA}，跑完也没有（每条命令都走临时数据目录）")
 finally:

@@ -11,6 +11,20 @@ enum ExportFolderGuard {
     /// 水印页「导出到 水印导出/」用的子文件夹（ImageLoader.excludedSubfolders 里那个，分析时跳过）。
     static let watermarkSubfolder = "水印导出"
 
+    /// `path` 就是 `dir` 或者在它里面（不管分析扫不扫得到；路径末尾还没建的也算）。按设备号 + inode 往上找，
+    /// 软链接、/private 别名、大小写都认得出（同 OriginalsCopier.insideAnalysis）。
+    static func isInside(_ path: String, _ dir: URL) -> Bool {
+        var root = stat()
+        guard stat(dir.path, &root) == 0 else { return false }
+        var url = URL(fileURLWithPath: path).standardizedFileURL
+        while true {
+            var here = stat()
+            if stat(url.path, &here) == 0, here.st_dev == root.st_dev, here.st_ino == root.st_ino { return true }
+            guard url.path != "/", !url.path.isEmpty else { return false }
+            url = url.deletingLastPathComponent()
+        }
+    }
+
     /// `folder` 在 `shoots` 里哪一个拍摄文件夹里面、会被它的分析扫到：返回那个拍摄文件夹；都不在 = nil。
     /// 同一个目录只查一次（水印页几百张照片多半就在一两个文件夹里）。
     static func blockingShoot(_ folder: URL, among shoots: [URL]) -> URL? {
@@ -50,7 +64,7 @@ enum ExportFolderGuard {
 
     /// 照片所在的文件夹往上推到拍摄文件夹：路径里最上面那一段分析跳过的子文件夹名（ImageLoader.excludedSubfolders，
     /// 和 listPhotos 一样按原名比）的上一级；没有就是它自己。
-    private static func photoShootRoot(_ dir: URL) -> URL {
+    static func photoShootRoot(_ dir: URL) -> URL {
         var url = URL(fileURLWithPath: dir.path, isDirectory: true).standardizedFileURL
         var root = url
         while true {

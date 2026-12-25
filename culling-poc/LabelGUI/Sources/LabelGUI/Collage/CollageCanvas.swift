@@ -881,6 +881,9 @@ struct CollageCanvasOverlay: View {
                     badgeRow(badge, frame: frame)
                 }
             }
+            ForEach(store.items.filter { store.overflowingItems.contains($0.id) }) { item in
+                itemOverflowBadge(item)
+            }
             if let g = hoverGutter {
                 gutterHighlight(g)
             }
@@ -1005,8 +1008,17 @@ struct CollageCanvasOverlay: View {
             if b.cutsFace { badge("exclamationmark.triangle.fill", "切脸", .red) }
             if b.bystander { badge("person.2.fill", "路人", AppPalette.warning) }
             if let up = b.upscale { badge("plus.magnifyingglass", "放大\(Int((up * 100).rounded()))%", AppPalette.warning) }
+            if b.textOverflow { badge("text.badge.xmark", "文字放不下", .red) }
         }
         .offset(x: r.minX + 6, y: r.minY + 6)
+    }
+
+    /// 文字图层的正文放不下：角标贴在图层左上角。
+    private func itemOverflowBadge(_ item: CollageItem) -> some View {
+        let handles = CollageItemHandles(item: item, canvas: store.project.canvas, layout: layout)
+        let corner = handles.corners.first ?? .zero
+        return badge("text.badge.xmark", "文字放不下", .red)
+            .offset(x: corner.x + 4, y: corner.y + 4)
     }
 
     private func badge(_ symbol: String, _ text: String?, _ color: Color) -> some View {

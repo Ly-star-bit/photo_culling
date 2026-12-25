@@ -12,6 +12,8 @@ import CryptoKit
 // 没带就按最近导出的那张，预览里说是哪张）。12-15 这种范围按编号认（同一个文件夹再导一次另存的交付名 1-2.jpg
 // 也叫这个名字：和表上那几张不是同一批就不猜，见 resolve）；表上编号够不着、两头都是全场唯一的文件号的
 // （7207-7215）按文件号区间认。
+// 列表序号、张数、时间日期、文件名后的 (1) 不当编号（ClientReplyNumbers.swift）；长得像文件名、这一场没有的进「没认出」，
+// 不当前一张的备注。
 
 enum ClientReply {
     struct Resolution {
@@ -37,6 +39,18 @@ enum ClientReply {
         /// notes 里只凭表上编号认的那几条（「12 去路人」：没写「备注：」，开头是表上第 12 张）：照片 id → 客户写的编号。
         /// 导入预览单列一行（numberedNotesLine），编号认错了看得见（优化分析 NR2）。
         var numberedNotes: [String: String] = [:]
+        /// 按确认表编号认出来的：客户写的编号 → 照片 id，按出现顺序。回复里有文件名时预览逐个列出（优化分析第二轮 1）。
+        var bySheetNumber: [(number: String, id: String)] = []
+        /// 回复里有文件名 / 文件号（认出来的、或者长得像文件名没认出的）。
+        var hasFileNames = false
+        /// 没当编号的数字（ReplyNumbers）：列表序号、张数时间这类、按去掉括号的名字认的「名字(1)」。
+        var skippedMarkers: [String] = []
+        var skippedNumbers: [String] = []
+        var skippedSuffixes: [String] = []
+        /// 这一场发过几张内容不一样的确认表（优化分析第二轮 12）。
+        var distinctSheets = 0
+        /// sheet 是摄影师换过的那张，不是最后一张。
+        var sheetChosen = false
     }
 
     /// 一行开头的这个词认得出唯一一张，是凭什么认的（noteSplit / markedNote 用）。
@@ -63,6 +77,11 @@ enum ClientReply {
         var deliveredFile: [String: Set<String>] = [:]
         var deliveredName: [String: Set<String>] = [:]
         var live: Set<String> = []
+        /// 文件名开头那几个字母（dscf、img_）、文件号的位数、开头几位（7212 → 72）：认打错的、不在本场的文件名用
+        /// （looksLikeFile / isStray / nearNumber）。
+        var prefixes: Set<String> = []
+        var widths: Set<Int> = []
+        var numberHeads: Set<String> = []
 
         init(_ items: [BatchItem], deliveries: [DeliveryRecord] = []) {
             for item in items {
@@ -72,8 +91,16 @@ enum ClientReply {
                     let url = URL(fileURLWithPath: path)
                     byFile[url.lastPathComponent.lowercased(), default: []].insert(item.id)
                     byName[url.deletingPathExtension().lastPathComponent.lowercased(), default: []].insert(item.id)
-                    if let n = ClientReply.fileNumber(url.deletingPathExtension().lastPathComponent) {
+                    let stem = url.deletingPathExtension().lastPathComponent
+                    if let n = ClientReply.fileNumber(stem) {
                         byNumber[n, default: []].insert(item.id)
+                        let digits = stem.reversed().prefix { $0.isASCII && $0.isNumber }.count
+                        widths.insert(digits)
+                        numberHeads.insert(String(stem.suffix(digits).dropLast(2)))
+                        let prefix = String(stem.dropLast(digits)).lowercased()
+                        if prefix.count >= 2, prefix.unicodeScalars.allSatisfy(\.isASCII), prefix.contains(where: \.isLetter) {
+                            prefixes.insert(prefix)
+                        }
                     }
                 }
                 // 文件号只按文件名登记，不看 id：id 末尾的数字不一定是文件号 —— 根目录后来放进一张同名的，它的 id 是
@@ -91,20 +118,61 @@ enum ClientReply {
         /// 不替你挑；默认的导出 JPG 交付名就是原名，两边是同一张。
         /// 纯数字、范围样的交付名不带扩展名时 deliveredFilename 不认（留给 resolve 和编号一起比），可原片名已经认上了的话
         /// （这一场的原片本来就叫 001.JPG），resolve 走不到编号那条：交付名在这里并进来一起比，不让原片名悄悄赢。
-        func byFilename(_ token: String) -> Set<String>? {
+        func byFilename(_ raw: String) -> Set<String>? {
+            let token = ReplyNumbers.unprotect(raw)
             let original = originalFilename(token)
             let lower = token.lowercased()
             let numberShaped = ClientReply.isDigits(Substring(lower)) || ClientReply.isRange(Substring(lower))
             let bare = original != nil && numberShaped ? deliveredName[lower] : nil
-            guard let delivered = deliveredFilename(token) ?? bare else { return original }
+            guard let delivered = deliveredFilename(token) ?? bare else { return original ?? numberedFile(token) }
             return original.map { $0.union(delivered) } ?? delivered
+        }
+
+        /// 「7214.jpg」：相机文件号带扩展名。只认四位以上 —— 「001.jpg」多半是别处导出时按序号起的名。
+        func numberedFile(_ token: String) -> Set<String>? {
+            let url = URL(fileURLWithPath: token.lowercased())
+            let stem = url.deletingPathExtension().lastPathComponent
+            guard ImageLoader.imageExtensions.contains(url.pathExtension), stem.count >= 4,
+                  ClientReply.isDigits(Substring(stem)) else { return nil }
+            return byNumber[ClientReply.fileNumber(stem) ?? ""]
+        }
+
+        /// 长得像照片文件名（这一场有没有另说）：带照片扩展名的、「DSCF7241」「IMG_1234」这种字母加四位以上数字、
+        /// 开头和这一场的文件名一样的（「DSCF724l」打错了一位）。
+        func looksLikeFile(_ raw: String) -> Bool {
+            let token = ReplyNumbers.unprotect(raw).lowercased()
+            let url = URL(fileURLWithPath: token)
+            if ImageLoader.imageExtensions.contains(url.pathExtension),
+               ClientReply.hasDigit(url.deletingPathExtension().lastPathComponent) { return true }
+            guard token.unicodeScalars.allSatisfy(\.isASCII) else { return false }
+            if prefixes.contains(where: { token.hasPrefix($0)
+                && token.dropFirst($0.count).prefix(2).filter(\.isNumber).count == 2 }) { return true }
+            // ISO3200、EV、RGB、NO.1234 是修图要求里会写的，不是文件名；单个字母的要六位以上（P1010023），车牌 A12345 不算。
+            guard let match = token.range(of: #"(?<![a-z])(?:[a-z]{2,6}[_-]?[0-9]{4,}|[a-z][0-9]{6,})(?:[_-][0-9]{1,3})?$"#,
+                                          options: .regularExpression) else { return false }
+            let letters = token[match].prefix { $0.isLetter }
+            return !["iso", "ev", "rgb", "no"].contains(String(letters))
+        }
+
+        /// 和这一场的文件号挨着的号（7241 对 72xx）：打错的多半长这样；「1080」「2024」「9999」不是。
+        func nearNumber(_ token: String) -> Bool { numberHeads.contains(String(token.dropLast(2))) }
+
+        /// 长得像文件名或相机文件号，但这一场认不出。
+        func isStray(_ token: String) -> Bool {
+            guard byFilename(token) == nil else { return false }
+            if ClientReply.isDigits(Substring(token)) {
+                return token.count >= 4 && widths.contains(token.count)
+                    && byNumber[ClientReply.fileNumber(token) ?? ""] == nil
+            }
+            return looksLikeFile(token)
         }
 
         /// byFilename 对上不止一张时，没认出里跟的说明：原片名认出一张、交付名指的是别的 =「交付文件名还是原片名？」
         /// （{序号:3} 导出的 001.jpg 是第 17 张，这一场又真有一张原片叫 001.JPG）；别的（不同子文件夹里同名、几次导出同名
         /// 指向不同的照片）= 重名。
         func ambiguity(_ token: String) -> String {
-            originalFilename(token)?.count == 1 ? "（交付文件名还是原片名？）" : "（重名）"
+            if originalFilename(token) == nil && deliveredFilename(token) == nil { return "（好几张都是这个号）" }
+            return originalFilename(token)?.count == 1 ? "（交付文件名还是原片名？）" : "（重名）"
         }
 
         /// 交付文件名：完整文件名 → 名字 → 去掉扩展名再按名字（扩展名的规矩和原片一样）。纯数字的名字（{序号:3}
@@ -209,17 +277,46 @@ enum ClientReply {
         var numbered = false
         /// 在第几行（lineTokens 填；表格认的 = -1）。确认表回复里一行什么都没认出时整行进「没认出」用（EC-05）。
         var line = -1
+        /// 备注里提到的、这一场没有的文件名：只进「没认出」，备注照收。
+        var mention = false
+    }
+
+    /// 一行（或一段、一个词）的三份，一个字符对一个字符：认照片看 `visible`（序号、张数、时间抹掉了），备注从 `clean`
+    /// （只抹了记号）上数从哪儿开始、从 `raw`（客户原话）里取。
+    private struct Piece {
+        var visible: String
+        var clean: String
+        var raw: String
+    }
+
+    /// 一行开头那个词和后面的备注。
+    private struct NoteSplit {
+        var head: String
+        var note: String
+        var numbered: Bool
+        var mentions: [String] = []
+
+        var words: [Word] {
+            [Word(token: head, note: note, numbered: numbered)] + mentions.map { Word(token: $0, mention: true) }
+        }
     }
 
     /// 普通文字按行切：整行就是这一场的一个文件名（带空格的文件名「IMG 0001.JPG」，确认表复制出来的
     /// 就是一行一个）就整行当一个词；开头是一张照片、后面是备注的（noteSplit）开头那张带上备注；否则这一行再按分隔符切。
     /// `original` = 没转半角的同一段字（halfwidth 一个字符换一个字符，行和位置都对得上）：备注取它，
     /// 客户打的全角逗号、括号原样留着。`isHead` = 这个词认得出唯一一张照片是凭什么（文件名、全场唯一的文件号、表上编号），nil = 认不出。
-    private static func lineTokens(_ text: String, original: String, lookup: Lookup,
-                                   isHead: (String) -> HeadKind?) -> [Word] {
+    /// `marks` = ReplyNumbers 扫出来的（列表序号、张数时间抹掉了）。`noise` = 抹掉以后什么都不剩的行。
+    private static func lineTokens(_ text: String, original: String, lookup: Lookup, isHead: (String) -> HeadKind?)
+        -> (words: [Word], marks: ReplyNumbers.Result, noise: Set<Int>) {
         let lines = text.components(separatedBy: .newlines)
         let originals = original.components(separatedBy: .newlines)
+        let session = ReplyNumbers.Session(
+            isFile: { lookup.byFilename($0) != nil },
+            isPhoto: { lookup.nameLike($0) },
+            looksLikeFile: { lookup.looksLikeFile($0) })
+        let marks = ReplyNumbers.scan(lines, session: session)
         var words: [Word] = []
+        var noise = Set<Int>()
         for (index, line) in lines.enumerated() {
             let first = words.count
             defer { for i in first..<words.count { words[i].line = index } }
@@ -230,36 +327,48 @@ enum ClientReply {
                 words.append(Word(token: raw))
                 continue
             }
+            let piece = Piece(visible: marks.lines[index].visible, clean: marks.lines[index].clean, raw: raw)
+            if !piece.visible.contains(where: { $0.isLetter || $0.isNumber }) { noise.insert(index) }
             // 不只看带空格的：「001-婚礼.JPG」整行是文件名，别让 headCuts 在「-婚」那里切开、把后半截当备注（NR2 加了那一刀）。
             if let whole = clean(line), lookup.byFilename(whole) != nil {
                 words.append(Word(token: whole))
                 continue
             }
-            if let marked = markedNote(line, original: raw, lookup: lookup, isHead: isHead) {
+            if let whole = clean(piece.clean), lookup.byFilename(whole) != nil {
+                words.append(Word(token: whole))
+                continue
+            }
+            if let marked = markedNote(piece, lookup: lookup, isHead: isHead) {
                 words.append(marked)
                 continue
             }
-            if let split = noteSplit(line, original: raw, lookup: lookup, isHead: isHead) {
-                words.append(Word(token: split.head, note: split.note, numbered: split.numbered))
+            if let split = noteSplit(piece, lookup: lookup, isHead: isHead) {
+                words += split.words
                 continue
             }
             // 一行好几张、开头那张带着备注（「7207 去路人，7208 瘦脸」）：按句读后面紧跟的照片切成几段，各带各的备注。
             // 开头那张没带备注的（「DSCF7207, DSCF7208 都要」）不切，照旧按分隔符切、不带备注。
-            if let parts = photoSegments(line, original: raw, isHead: isHead), parts.count >= 2,
-               let first = noteSplit(parts[0].half, original: parts[0].raw, lookup: lookup, isHead: isHead) {
-                words.append(Word(token: first.head, note: first.note, numbered: first.numbered))
-                for part in parts.dropFirst() {
-                    if let split = noteSplit(part.half, original: part.raw, lookup: lookup, isHead: isHead) {
-                        words.append(Word(token: split.head, note: split.note, numbered: split.numbered))
-                    } else {
-                        words += plainWords(part.half, lookup: lookup, isHead: isHead)
+            // 后面某一段开头是打错 / 不在本场的文件名（「DSCF7212 去路人，DSCF7241」）也切：那一段整个进「没认出」。
+            if let parts = photoSegments(piece, lookup: lookup, isHead: isHead), parts.count >= 2 {
+                let firstSplit = noteSplit(parts[0].piece, lookup: lookup, isHead: isHead)
+                if firstSplit != nil || parts.contains(where: \.stray) {
+                    for (n, part) in parts.enumerated() {
+                        // 打错的那一段里没有别的认得出的照片：连后面的话一起列出来，看得见客户要改什么。
+                        if part.stray && !tokens(part.piece.visible).contains(where: { lookup.byFilename($0) != nil || lookup.nameLike($0) }) {
+                            words.append(Word(token: part.piece.raw.trimmingCharacters(in: .whitespacesAndNewlines
+                                .union(clauseBreaks))))
+                        } else if let split = n == 0 ? firstSplit : noteSplit(part.piece, lookup: lookup, isHead: isHead) {
+                            words += split.words
+                        } else {
+                            words += plainWords(part.piece.visible, lookup: lookup, isHead: isHead)
+                        }
                     }
+                    continue
                 }
-                continue
             }
-            words += plainWords(line, lookup: lookup, isHead: isHead)
+            words += plainWords(piece.visible, lookup: lookup, isHead: isHead)
         }
-        return words
+        return (words, marks, noise)
     }
 
     /// 确认表复制出来的那种行：「DSCF7207 备注：去路人」（一个像照片的词、空白、记号）。记号后面整段原样算备注，一个字也
@@ -269,8 +378,8 @@ enum ClientReply {
     /// 照旧按普通文字认（「选好了 备注：7207去路人」）。
     /// 开头是表上编号的（「12 备注：去路人」）也收备注：显式写了「备注」的一定是备注（优化分析 NR2，以前编号不算开头、备注丢了）。
     /// 编号和文件号对不上的（「120 备注：…」，见 HeadKind）照旧只交编号去认、报「文件号还是编号？」，备注不要。
-    private static func markedNote(_ line: String, original: String, lookup: Lookup,
-                                   isHead: (String) -> HeadKind?) -> Word? {
+    private static func markedNote(_ piece: Piece, lookup: Lookup, isHead: (String) -> HeadKind?) -> Word? {
+        let line = piece.clean, original = piece.raw
         guard let mark = line.range(of: #"\s+备注[:：]"#, options: .regularExpression) else { return nil }
         let scalars = Array(line.unicodeScalars)
         let source = Array(original.unicodeScalars)
@@ -300,42 +409,105 @@ enum ClientReply {
     /// 按分隔符切成词。紧贴着汉字写的照片（「7208瘦脸」）拆成这张照片和它的备注 —— 以前整个词进「没认出」；
     /// 这一场的文件名本身带汉字的（「婚礼001.JPG」）不拆。
     private static func plainWords(_ text: String, lookup: Lookup, isHead: (String) -> HeadKind?) -> [Word] {
-        tokens(text).map { token in
+        tokens(text).flatMap { token -> [Word] in
             guard lookup.byFilename(token) == nil, token.unicodeScalars.contains(where: { !$0.isASCII }),
-                  let split = noteSplit(token, original: token, lookup: lookup, isHead: isHead) else {
-                return Word(token: token)
+                  let split = noteSplit(Piece(visible: token, clean: token, raw: token), lookup: lookup, isHead: isHead) else {
+                return [Word(token: token)]
             }
-            return Word(token: split.head, note: split.note, numbered: split.numbered)
+            return split.words
         }
     }
 
     /// 一行里在句读（逗号、顿号、分号、句号、叹号、问号）后面紧跟着又一张照片（全场唯一的文件名 / 文件号）的地方切成几段，
-    /// 分隔用的句读不要；`half` 是转过半角的、`raw` 是同一段原文。一刀都切不出 = nil。
+    /// 分隔用的句读不要。一刀都切不出 = nil。
     /// 表上编号（HeadKind.sheet）不拿来切段：「7207 去路人，3 处要修」的 3 是备注里的字，不是又一张。
-    private static func photoSegments(_ line: String, original: String,
-                                      isHead: (String) -> HeadKind?) -> [(half: String, raw: String)]? {
-        let scalars = Array(line.unicodeScalars)
-        let source = Array(original.unicodeScalars)
+    /// 打错的、不在本场的文件名（`stray`）：在句读或空格后面的也切一刀，那一段不并进前一张的备注。
+    private static func photoSegments(_ piece: Piece, lookup: Lookup,
+                                      isHead: (String) -> HeadKind?) -> [(piece: Piece, stray: Bool)]? {
+        let seen = Array(piece.visible.unicodeScalars)
+        let scalars = Array(piece.clean.unicodeScalars)
+        let source = Array(piece.raw.unicodeScalars)
         let raw = source.count == scalars.count ? source : scalars
-        var bounds: [(end: Int, next: Int)] = []
-        for (i, s) in scalars.enumerated() where clauseBreaks.contains(s) {
+        var bounds: [(end: Int, next: Int, stray: Bool)] = []
+        for (i, s) in seen.enumerated() {
+            let isBreak = clauseBreaks.contains(s)
+            guard isBreak || CharacterSet.whitespaces.contains(s) else { continue }
             var start = i + 1
-            while start < scalars.count, CharacterSet.whitespaces.contains(scalars[start]) { start += 1 }
+            while start < seen.count, CharacterSet.whitespaces.contains(seen[start]) { start += 1 }
             var end = start
-            while end < scalars.count, !clauseBreaks.contains(scalars[end]) { end += 1 }
-            guard end > start, startsWithHead(Array(scalars[start..<end]), isHead: { isHead($0) == .unique }) else { continue }
-            bounds.append((i, start))
+            while end < seen.count, !clauseBreaks.contains(seen[end]) { end += 1 }
+            guard end > start, bounds.last?.next != start else { continue }
+            let segment = Array(seen[start..<end])
+            if isBreak && startsWithHead(segment, isHead: { isHead($0) == .unique }) {
+                bounds.append((i, start, false))
+                continue
+            }
+            // 段开头那一串字母数字；「照 DSCF9999 那样」这种拿来比的不切。
+            let name = String(String.UnicodeScalarView(segment.prefix { $0.isASCII && !CharacterSet.whitespaces.contains($0) }))
+            guard let head = clean(name), lookup.isStray(head) else { continue }
+            if isDigits(Substring(head)) {
+                // 光一个号：句读后面、和本场的号挨着或者单独一个（「，9999 黑白」），才算又要一张（「，1080就行」不算）。
+                let after = segment.dropFirst(name.unicodeScalars.count).first
+                let alone = after.map(CharacterSet.whitespaces.contains) ?? true
+                guard isBreak, alone || lookup.nearNumber(head) else { continue }
+            }
+            let before = String(String.UnicodeScalarView(seen[..<i])).trimmingCharacters(in: noteLead)
+            guard !referenceWords.contains(where: before.hasSuffix) else { continue }
+            bounds.append((i, start, true))
         }
         guard !bounds.isEmpty else { return nil }
         func text(_ part: ArraySlice<Unicode.Scalar>) -> String { String(String.UnicodeScalarView(part)) }
-        var parts: [(half: String, raw: String)] = []
-        var start = 0
-        for bound in bounds {
-            parts.append((text(scalars[start..<bound.end]), text(raw[start..<bound.end])))
-            start = bound.next
+        func cut(_ range: Range<Int>) -> Piece {
+            Piece(visible: text(seen[range]), clean: text(scalars[range]), raw: text(raw[range]))
         }
-        parts.append((text(scalars[start...]), text(raw[start...])))
+        var parts: [(piece: Piece, stray: Bool)] = []
+        var start = 0
+        var stray = false
+        for bound in bounds {
+            parts.append((cut(start..<max(start, bound.end)), stray))
+            start = bound.next
+            stray = bound.stray
+        }
+        parts.append((cut(start..<seen.count), stray))
         return parts
+    }
+
+    /// 文件名前面是这些字 = 拿它来比的（「色调照 DSCF9999」），不是又要一张。
+    private static let referenceWords = ["照", "像", "跟", "和", "同", "参考", "参照", "按", "比", "用", "如", "换成", "换到",
+                                         "类似", "仿"]
+
+    /// 备注里打错的、不在本场的文件名和相机文件号。`splits` = 它是单列的又一张（这一行不当备注、照分隔符切）；
+    /// 否则备注照收，另在「没认出」里提一句。夹在字中间切不开的一律留着备注 —— 不能为了它把备注悄悄丢掉。
+    private static func strays(in rest: String, lookup: Lookup) -> [(name: String, splits: Bool)] {
+        var out: [(name: String, splits: Bool)] = []
+        let pattern = #"[A-Za-z0-9_\-.()\x{1}\x{2}\x{3}]+"#
+        var from = rest.startIndex
+        while from < rest.endIndex,
+              let range = rest.range(of: pattern, options: .regularExpression, range: from..<rest.endIndex) {
+            from = range.upperBound
+            let name = rest[range].trimmingCharacters(in: CharacterSet(charactersIn: ".-()"))
+            guard !name.isEmpty, lookup.isStray(name) else { continue }
+            let before = String(rest[..<range.lowerBound])
+            let lead = before.replacingOccurrences(of: #"还有|以及|还要|也要|和|跟|与|及|要"#, with: "",
+                                                   options: .regularExpression).trimmingCharacters(in: noteLead)
+            let splits: Bool
+            if isDigits(Substring(name)) {
+                // 光一个号：后面紧跟着别的字、又不和本场的号挨着（「2000万像素」「2024字样」），是要求里的数字，不算。
+                let alone = rest[range.upperBound...].unicodeScalars.first.map { !$0.properties.isIdeographic } ?? true
+                let broken = lead.isEmpty
+                    || before.trimmingCharacters(in: .whitespaces).unicodeScalars.last.map(clauseBreaks.contains) == true
+                splits = broken && (alone || lookup.nearNumber(name))
+                // 夹在要求里的数字（「修到4000」）不提；和本场的号挨着的提一句。
+                if !splits && !lookup.nearNumber(name) { continue }
+            } else if lead.isEmpty {
+                splits = true
+            } else {
+                let spaced = before.unicodeScalars.last.map { noteLead.contains($0) || clauseBreaks.contains($0) } == true
+                splits = spaced && !referenceWords.contains(where: before.trimmingCharacters(in: noteLead).hasSuffix)
+            }
+            out.append((ReplyNumbers.unprotect(name), splits))
+        }
+        return out
     }
 
     /// 切段用的句读（转过半角以后的：全角逗号、分号、叹号、问号已经是半角的了）。冒号不算（「DSCF7207：瘦脸」）。
@@ -416,22 +588,24 @@ enum ClientReply {
     /// - 开头是表上编号的（「12 去路人」，HeadKind.sheet）：后面的话一个数字都不带才算备注（用户定的规则，优化分析 NR2）——
     ///   「12、35 都要」「12 还有 35」照旧都是要的照片；「12 修 3 处」拿不准，也照旧按分隔符切（12 和表上第 3 张都认进来、都看得见）。
     ///   返回的 numbered = true：导入预览单列一行说是按编号认的。
-    private static func noteSplit(_ line: String, original: String, lookup: Lookup,
-                                  isHead: (String) -> HeadKind?) -> (head: String, note: String, numbered: Bool)? {
-        let scalars = Array(line.unicodeScalars)
-        let source = Array(original.unicodeScalars)
+    private static func noteSplit(_ piece: Piece, lookup: Lookup, isHead: (String) -> HeadKind?) -> NoteSplit? {
+        let seen = Array(piece.visible.unicodeScalars)
+        let scalars = Array(piece.clean.unicodeScalars)
+        let source = Array(piece.raw.unicodeScalars)
         let raw = source.count == scalars.count ? source : scalars
         // 开头那个词可能带空格（「IMG 0001.JPG 黑白」）：在头几个分隔符处切，长的先试。中文紧贴着文件名打的
         // （「7207去路人」「DSCF7207瘦脸」）在字母数字和汉字交界处也切一刀。
-        for cut in headCuts(scalars).reversed() {
-            let headText = String(String.UnicodeScalarView(scalars[..<cut]))
+        for cut in headCuts(seen).reversed() {
+            let headText = String(String.UnicodeScalarView(seen[..<cut]))
             guard let head = clean(headText), let kind = isHead(head) else { continue }
             let restText = String(String.UnicodeScalarView(scalars[cut...]))
             let rest = restText.trimmingCharacters(in: noteLead)
-            guard !rest.isEmpty else { return nil }
+            guard !rest.isEmpty, !ReplyNumbers.isOnlyCount(rest) else { return nil }
+            let shown = String(String.UnicodeScalarView(seen[cut...]))
             // 备注从哪儿开始（在转过半角的这一行上数，原文同一个位置）：前面的分隔去掉，客户自己写的字一个不动。
             var start = noteStart(scalars, from: cut)
             var numbered = false
+            var mentions: [String] = []
             if rest.hasPrefix("备注") {
                 // 只去掉记号自己：「备注」、后面至多一个冒号、空白（「备注：-1档」的 - 是客户写的）。
                 start = cut
@@ -441,18 +615,22 @@ enum ClientReply {
                 while start < scalars.count, CharacterSet.whitespaces.contains(scalars[start]) { start += 1 }
             } else {
                 // 表上编号开头：后面带一个数字都不算备注（见上）。
-                if kind == .sheet && hasDigit(restText) { return nil }
+                if kind == .sheet && hasDigit(shown) { return nil }
                 numbered = kind == .sheet
                 // 「第 12 张」「35 号」明说是第几张的：照旧当要的照片（「DSCF7207 第12张 谢谢」）。
-                if restText.range(of: #"第\s*[0-9]+|[0-9]+\s*[张張号號]"#, options: .regularExpression) != nil { return nil }
-                let words = tokens(restText)
+                if shown.range(of: #"第\s*[0-9]+|[0-9]+\s*[张張号號]"#, options: .regularExpression) != nil { return nil }
+                let words = tokens(shown)
                 if words.contains(where: { mentionsPhoto($0, lookup: lookup) }) { return nil }
                 let numbers = words.filter { isDigits(Substring($0)) }.count
                 if numbers >= 2 || (!words.isEmpty && numbers == words.count) { return nil }
+                // 打错的、不在本场的文件名（「DSCF7212、DSCF7241」）不当备注。
+                let odd = strays(in: shown, lookup: lookup)
+                if odd.contains(where: \.splits) { return nil }
+                mentions = odd.map(\.name)
             }
             let note = String(String.UnicodeScalarView(raw[min(start, raw.count)...]))
             let trimmedNote = note.trimmingCharacters(in: .whitespacesAndNewlines)
-            return trimmedNote.isEmpty ? nil : (head, trimmedNote, numbered)
+            return trimmedNote.isEmpty ? nil : NoteSplit(head: head, note: trimmedNote, numbered: numbered, mentions: mentions)
         }
         return nil
     }
@@ -552,8 +730,9 @@ enum ClientReply {
     }
 
     /// `deliveries`：这一场导出过的交付对照（exports.json），客户按导出的文件名回也认得回原片。
+    /// `sheetID`：没带表号时改按这张确认表认编号（导入框里换过表）；带表号的回复以表号为准。
     static func resolve(_ text: String, items: [BatchItem], sheets: [ProofSheet],
-                        deliveries: [DeliveryRecord] = []) -> Resolution {
+                        deliveries: [DeliveryRecord] = [], sheetID: String? = nil) -> Resolution {
         let lookup = Lookup(items, deliveries: deliveries)
         var r = Resolution()
         let half = halfwidth(text)
@@ -562,8 +741,11 @@ enum ClientReply {
         if let header {
             r.sheet = sheets.last { $0.id == header }
         } else {
-            r.sheet = sheets.last
+            let chosen = sheetID.flatMap { id in sheets.last { $0.id == id } }
+            r.sheet = chosen ?? sheets.last
+            r.sheetChosen = chosen != nil && chosen?.id != sheets.last?.id
         }
+        r.distinctSheets = Set(sheets.map(\.ids)).count
         var seen = Set<String>()
         var unknownSeen = Set<String>()
         /// 这个词带着的备注：认出照片时记到那张上。
@@ -639,14 +821,24 @@ enum ClientReply {
         let parsed = table(spoken, lookup: lookup)
         r.tableColumns = parsed?.columns
         r.tableDropped = Set(parsed?.dropped ?? []).count
-        let words = parsed.map { $0.tokens.map { Word(token: $0) } }
-            ?? lineTokens(rest, original: spoken, lookup: lookup, isHead: headKind)
+        let cut = parsed == nil ? lineTokens(rest, original: spoken, lookup: lookup, isHead: headKind) : nil
+        let words = parsed.map { $0.tokens.map { Word(token: $0) } } ?? cut?.words ?? []
+        r.skippedMarkers = cut?.marks.markers ?? []
+        r.skippedNumbers = cut?.marks.others ?? []
+        r.skippedSuffixes = cut?.marks.suffixes ?? []
+        countedLines.formUnion(cut?.noise ?? [])
         for word in words {
-            let token = word.token
+            let token = ReplyNumbers.unprotect(word.token)
             currentLine = word.line
             pendingNote = word.note
             pendingNumbered = word.numbered ? token : nil
+            if lookup.looksLikeFile(token) { r.hasFileNames = true }
+            if word.mention {
+                miss(token + "（备注里提到的，没当要选的）")
+                continue
+            }
             if let ids = lookup.byFilename(token) {
+                r.hasFileNames = true
                 if ids.count == 1, let id = ids.first { hit(id) } else { miss(token + lookup.ambiguity(token)) }
                 continue
             }
@@ -674,12 +866,16 @@ enum ClientReply {
                 // 好几张都是的拿不准，照旧进「没认出」。
                 let indexReaches: Bool = photos?.contains { $0 != nil } ?? false
                 if byIndex == nil, !indexReaches, let files = fileRange(parts[0], parts[1]) {
+                    r.hasFileNames = true
                     files.forEach(hit)
                     continue
                 }
                 guard r.sheet != nil else { r.numbersWithoutSheet = true; miss(token); continue }
                 guard let byIndex else { miss(token); continue }
-                byIndex.forEach(hit)
+                for (n, id) in zip(a...b, byIndex) {
+                    if !seen.contains(id) { r.bySheetNumber.append((String(n), id)) }
+                    hit(id)
+                }
                 r.usedSheet = true
                 continue
             }
@@ -708,8 +904,10 @@ enum ClientReply {
             case let (file?, index?) where file != index:
                 miss(token + "（文件号还是编号？）")
             case let (file?, _):
+                r.hasFileNames = true
                 hit(file)
             case let (nil, index?):
+                if !seen.contains(index) { r.bySheetNumber.append((token, index)) }
                 hit(index)
                 r.usedSheet = true
             default:
@@ -755,12 +953,16 @@ enum ClientReply {
             lines.append(table)
         }
         if r.usedSheet, let sheet = r.sheet {
-            lines.append("编号按 \(sheet.title)对" + (r.header == nil ? "（没带表号，按最近导出的那张）" : ""))
+            let how: String = r.sheetChosen ? "（没带表号，按你换的这张）" : "（没带表号，按最近导出的那张）"
+            lines.append("编号按 \(sheet.title)对" + (r.header == nil ? how : ""))
         } else if let header = r.header, r.sheet == nil {
             lines.append("表号 \(header) 不是这一场导出的确认表，编号认不了（文件名照样认）")
         } else if r.numbersWithoutSheet {
             lines.append("这一场还没导出过确认表，编号认不了（文件名、文件号照样认）")
         }
+        if let many = manySheetsLine(r) { lines.append(many) }
+        if let listed = sheetNumbersLine(r) { lines.append(listed) }
+        if let skipped = skippedLine(r) { lines.append(skipped) }
         if let note = notesLine(r) { lines.append(note) }
         if let numbered = numberedNotesLine(r) { lines.append(numbered) }
         if let quota = quotaLine(r) { lines.append(quota) }
@@ -772,6 +974,49 @@ enum ClientReply {
             lines.append(add)
         }
         return lines
+    }
+
+    static let manySheetsPrefix = "这一场发过"
+    static let sheetNumbersPrefix = "按表上编号认的"
+    static let skippedPrefix = "没当编号"
+
+    /// 预览里要标橙的行：摄影师得看一眼、认错了会选错照片的。
+    static func warns(_ line: String) -> Bool {
+        [numberedNotePrefix, manySheetsPrefix, sheetNumbersPrefix, skippedPrefix].contains(where: line.hasPrefix)
+    }
+
+    /// 发过两张以上内容不一样的确认表、回复没带表号、又按编号认了：说清按哪一张（优化分析第二轮 12）。
+    static func manySheetsLine(_ r: Resolution) -> String? {
+        guard r.header == nil, r.usedSheet, r.distinctSheets >= 2, let sheet = r.sheet else { return nil }
+        let which: String = r.sheetChosen ? "你换的这张" : "最后一张"
+        return manySheetsPrefix + " \(r.distinctSheets) 张不一样的确认表、回复里没带表号：编号按\(which)认的（\(sheet.title)）。"
+            + "客户看的要是另一张，在下面换"
+    }
+
+    /// 回复里有文件名、又有按表上编号认进来的：一个个列出来（多半是混进来的别的数字）。
+    static func sheetNumbersLine(_ r: Resolution) -> String? {
+        guard r.hasFileNames, !r.bySheetNumber.isEmpty else { return nil }
+        let shown = r.bySheetNumber.prefix(40).map { $0.number + " → " + $0.id }.joined(separator: "、")
+        let more: String = r.bySheetNumber.count > 40 ? "…" : ""
+        return sheetNumbersPrefix + " \(r.bySheetNumber.count) 张：\(shown)\(more)（回复里写的是文件名，看看这几个数字是不是编号）"
+    }
+
+    /// 没当编号的数字，一样样列出来。
+    static func skippedLine(_ r: Resolution) -> String? {
+        func some(_ list: [String]) -> ArraySlice<String> { list.prefix(12) }
+        func more(_ list: [String]) -> String { list.count > 12 ? "…" : "" }
+        var parts: [String] = []
+        if !r.skippedMarkers.isEmpty {
+            parts.append("列表序号 " + some(r.skippedMarkers).joined(separator: "、") + more(r.skippedMarkers))
+        }
+        if !r.skippedNumbers.isEmpty {
+            parts.append("张数、时间这类 " + some(r.skippedNumbers).map { "「\($0)」" }.joined() + more(r.skippedNumbers))
+        }
+        if !r.skippedSuffixes.isEmpty {
+            parts.append(some(r.skippedSuffixes).map { "「\($0)」" }.joined() + more(r.skippedSuffixes) + " 按去掉括号的名字认")
+        }
+        guard !parts.isEmpty else { return nil }
+        return skippedPrefix + "：" + parts.joined(separator: "；") + "（要说的是表上第几张，写成「第 12 张」）"
     }
 
     /// 「带备注 2 张：DSCF7207「去路人」、DSCF7210「黑白」」（按认出的顺序，最多列 3 张，每条太长截掉）。
@@ -1136,8 +1381,8 @@ extension BatchStore {
     }
 
     /// 粘贴进来的客户回复认成哪些照片（导入框边打字边算）。
-    func resolveClientReply(_ text: String) -> ClientReply.Resolution {
-        ClientReply.resolve(text, items: items, sheets: proofSheets, deliveries: deliveryRecords)
+    func resolveClientReply(_ text: String, sheetID: String? = nil) -> ClientReply.Resolution {
+        ClientReply.resolve(text, items: items, sheets: proofSheets, deliveries: deliveryRecords, sheetID: sheetID)
     }
 
     /// 「标记为客户选中」：加到原来的客户选中上（客户常常分几次回，加选是常事）。一步 ⌘Z 撤回。

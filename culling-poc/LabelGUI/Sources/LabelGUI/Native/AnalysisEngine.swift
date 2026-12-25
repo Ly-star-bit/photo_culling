@@ -61,9 +61,14 @@ enum AnalysisEngine {
         /// id + same mtime on the next run means the analysis is still valid.
         let srcMtime: Double?
         let srcSize: Int?
-        /// JPEG 尾巴缺了（没有结束标记）：判决层带「文件损坏」直接废，不进 VLM。
+        /// 文件不完整（ImageLoader.fileTruncated：JPEG / PNG / HEIF）：判决层带「文件损坏」直接废，不进 VLM。
         let fileCorrupt: Bool
         var burstGroup: Int = 0
+        /// RAW 配对的 JPG / HEIF 坏了、这张是从 RAW 解的：坏的那个文件在哪（decodePath 这时是 RAW）和它当时的大小 / 时间。
+        var brokenPairPath: String? = nil
+        var brokenPairStamp: ImageLoader.FileStamp? = nil
+        /// RAW+JPG 一对的 RAW 有多大：写 XMP、移废片前核对 RAW 还是不是分析时那一个。
+        var rawStamp: ImageLoader.FileStamp? = nil
     }
 
     static let hashThreshold = 10
@@ -94,7 +99,7 @@ enum AnalysisEngine {
         /// Photos that failed to decode/analyze — surfaced to the user instead of
         /// silently shrinking the set.
         let failed: [String]
-        /// 解得出来、但文件是坏的（JPEG 截断）：照常进网格，带「文件损坏」判废片。
+        /// 解得出来、但文件是坏的（截断）：照常进网格，带「文件损坏」判废片。
         let corrupt: [String]
         let cancelled: Bool
         /// 这一次写了预览图（previews/<id>.jpg）的照片，按文件夹顺序：分析了的（新的、改过的）和分析结果还能用、
@@ -102,6 +107,13 @@ enum AnalysisEngine {
         var previewsWritten: [String] = []
         /// 改了名（或挪了子文件夹）、按文件大小 + 修改时间认回原来 id 的照片（PhotoIDMemory 第三遍，EC-02），按文件夹顺序。
         var refound: [String] = []
+        /// RAW 配对的 JPG / HEIF 坏了、改从 RAW 解的那几张，按文件夹顺序。
+        var brokenPair: [String] = []
+        /// 没读进来的子文件夹（读不了的、链接进来的）：里面的照片没算进来。
+        var skippedFolders: [ImageLoader.SkippedFolder] = []
+        /// 同一个路径换了别的照片、旧记录没沿用的那几张；replacedBackup = 旧记录备份在哪（本来就没记着什么 = nil）。
+        var replaced: [String] = []
+        var replacedBackup: URL? = nil
     }
 
     /// Thread-safe cooperative cancellation flag shared with the UI.
@@ -112,12 +124,15 @@ enum AnalysisEngine {
         var isSet: Bool { lock.lock(); defer { lock.unlock() }; return flag }
     }
 
+    /// `onReplaced`：认出换过的照片、盘上的旧记录备份并拿掉以后、开始分析之前调一次（分析线程上）——
+    /// 界面把内存里的那份也拿掉。
     /// `onPhoto` fires as EACH photo's analysis completes (from worker threads) —
     /// the GUI streams provisional results into the grid instead of staring at a
     /// progress bar for a 3000-photo shoot. Final authoritative data (with burst
     /// groups) still lands via the JSON files at the end.
     static func analyzeFolder(_ photoDir: URL, dataDir: URL,
                               cancel: CancelFlag = CancelFlag(),
+                              onReplaced: ((_ ids: Set<String>, _ backup: URL?) -> Void)? = nil,
                               onPhoto: (@Sendable (PhotoAnalysis) -> Void)? = nil,
                               progress: @escaping @Sendable (String) -> Void) throws -> Summary {
         var isDir: ObjCBool = false
@@ -136,14 +151,32 @@ enum AnalysisEngine {
         if let problem = ImageLoader.folderReadProblem(photoDir) {
             throw NSError(domain: "AnalysisEngine", code: 3, userInfo: [NSLocalizedDescriptionKey: problem])
         }
-        let photos = ImageLoader.listPhotos(in: photoDir, previous: previousIDs)
+        let scanned = ImageLoader.scan(in: photoDir, previous: previousIDs)
+        let photos = scanned.photos
         guard !photos.isEmpty else {
-            throw NSError(domain: "AnalysisEngine", code: 1,
-                          userInfo: [NSLocalizedDescriptionKey: "这个文件夹 (含子文件夹) 里没有支持的图片文件 (RAW/JPG/PNG/HEIC/TIFF)"])
+            var text = "这个文件夹 (含子文件夹) 里没有支持的图片文件 (RAW/JPG/PNG/HEIC/TIFF)"
+            if let note = ImageLoader.SkippedFolder.note(scanned.skipped) { text += "；" + note }
+            throw NSError(domain: "AnalysisEngine", code: 1, userInfo: [NSLocalizedDescriptionKey: text])
         }
 
         let previewDir = dataDir.appendingPathComponent("previews")
         try FileManager.default.createDirectory(at: previewDir, withIntermediateDirectories: true)
+
+        // 同一个路径换了别的照片（固定的工作文件夹反复用、相机编号归零）：按路径沿用的 id 上记着的改判、客户选中、
+        // 备注是上一张的。备份好、拿掉，再分析；旧预览一起删（取消了的话别让新照片配着旧图）。
+        let replaced = previousIDs.replaced(photos, root: photoDir)
+        var replacedBackup: URL?
+        if !replaced.isEmpty {
+            do {
+                replacedBackup = try SessionRecords.retire(replaced, in: dataDir)
+            } catch {
+                throw NSError(domain: "AnalysisEngine", code: 4, userInfo: [NSLocalizedDescriptionKey:
+                    "有 \(replaced.count) 张是换过的新照片，旧的改判、客户选中备份不了（\(Diagnostics.describeIO(error))），"
+                    + "分析没有开始：先腾出磁盘空间再分析"])
+            }
+            for id in replaced { try? FileManager.default.removeItem(at: previewDir.appendingPathComponent("\(id).jpg")) }
+            onReplaced?(replaced, replacedBackup)
+        }
 
         // --- Incremental reuse: photos already analyzed by a previous NATIVE
         // run, whose source file hasn't changed (id + mtime) and whose preview
@@ -165,7 +198,7 @@ enum AnalysisEngine {
             let readableManifest = Manifest.decodablePhotoIDs(mData) ?? []
             let readableLayer1 = Layer1File.reusableIDs(lData) ?? []
             for p in mPhotos {
-                if let id = p["id"] as? String, readableManifest.contains(id) { oldManifestByID[id] = p }
+                if let id = p["id"] as? String, readableManifest.contains(id), !replaced.contains(id) { oldManifestByID[id] = p }
             }
             for r in lResults where r["error"] == nil {
                 if let id = r["id"] as? String, readableLayer1.contains(id) { oldLayer1ByID[id] = r }
@@ -175,25 +208,26 @@ enum AnalysisEngine {
         var reusedEntries: [(id: String, manifest: [String: Any], layer1: [String: Any])] = []
         var todo: [ImageLoader.PhotoFile] = []
         var candidates: [(file: ImageLoader.PhotoFile, manifest: [String: Any], layer1: [String: Any])] = []
+        // 复用的照片里，预览要按对的颜色重做的那几张。
+        var recolor = Set<String>()
         for file in photos {
             let previewURL = previewDir.appendingPathComponent("\(file.stem).jpg")
-            if let l1 = oldLayer1ByID[file.stem],
+            if var l1 = oldLayer1ByID[file.stem],
                var m = oldManifestByID[file.stem],
-               let saved = l1["src_mtime"] as? Double,
-               let current = ImageLoader.FileStamp.of(file.decodeURL),
-               abs(saved - current.mtime) < 1.0,
-               // Entries written before src_size existed match on mtime alone.
-               (l1["src_size"] as? Int).map({ $0 == current.size }) ?? true {
-                var l1 = l1
-                // 旧版本分析的没查过文件完整性：补查一次尾巴（只读最后 64KB），之后就记在结果里了。
-                if l1["file_corrupt"] == nil { l1["file_corrupt"] = ImageLoader.jpegTruncated(file.decodeURL) }
+               let source = reusableSource(file, manifest: m, layer1: &l1) {
+                // 旧版本把相机直出的 Adobe RGB 当 sRGB 做了预览（发灰）：查一次文件头，是的话只重做预览，数值原样。
+                if l1["preview_color"] == nil {
+                    if CameraColor.assumed(at: source) != nil { recolor.insert(file.stem) }
+                    l1["preview_color"] = true
+                }
                 // 旧版本没记机身序列号：只读文件头补上（不解码），近似重复才能按机身分开串。
-                if m["body_serial"] == nil { m["body_serial"] = ImageLoader.bodySerial(of: file.decodeURL) ?? "" }
+                if m["body_serial"] == nil { m["body_serial"] = ImageLoader.bodySerial(of: source) ?? "" }
                 // The analysis numbers are still valid, but the file layout may
                 // not be: a RAF copied in next to an analyzed JPG makes the RAW
                 // the primary (XMP goes beside it) — refresh paths every run.
                 m["raw_path"] = file.primaryURL.path
-                m["decode_path"] = file.decodeURL.path
+                m["decode_path"] = source.path
+                if source != file.decodeURL { m["broken_jpg_path"] = file.decodeURL.path }
                 m["preview_path"] = previewURL.path
                 candidates.append((file, m, l1))
             } else {
@@ -203,7 +237,8 @@ enum AnalysisEngine {
         // 分析结果还有效、只是预览图没了（掉出最近 15 场被清掉的）：只重做预览，数值原样复用 —— 省时间；
         // 分析版本 3 以前人脸质量每次有点抖，整张重分析的话人工改判以外的判决可能悄悄变掉。重做失败的才整张重分析。
         let missing = candidates.indices.filter {
-            !fm.fileExists(atPath: previewDir.appendingPathComponent("\(candidates[$0].file.stem).jpg").path)
+            recolor.contains(candidates[$0].file.stem)
+                || !fm.fileExists(atPath: previewDir.appendingPathComponent("\(candidates[$0].file.stem).jpg").path)
         }
         var regenerated = [Bool](repeating: true, count: candidates.count)
         if !missing.isEmpty {
@@ -214,14 +249,18 @@ enum AnalysisEngine {
                 guard !cancel.isSet else { return }
                 let c = candidates[missing[k]]
                 let url = previewDir.appendingPathComponent("\(c.file.stem).jpg")
-                let ok = ImageLoader.load(c.file.decodeURL).map { ImageLoader.savePreview($0.image, to: url) } ?? false
+                let source = (c.manifest["decode_path"] as? String).map { URL(fileURLWithPath: $0) } ?? c.file.decodeURL
+                let ok = ImageLoader.load(source).map { ImageLoader.savePreview($0.display, to: url) } ?? false
                 lock.lock(); regenerated[missing[k]] = ok; lock.unlock()
             }
         }
         // 取消了：没来得及补的照样留着（分析结果不丢，只是还没预览，下次再补）。
         let keepAll = cancel.isSet
         for (i, c) in candidates.enumerated() {
-            if regenerated[i] || keepAll { reusedEntries.append((c.file.stem, c.manifest, c.layer1)) } else { todo.append(c.file) }
+            var layer1 = c.layer1
+            // 取消时没来得及重做颜色的：下次还要查。
+            if !regenerated[i], recolor.contains(c.file.stem) { layer1.removeValue(forKey: "preview_color") }
+            if regenerated[i] || keepAll { reusedEntries.append((c.file.stem, c.manifest, layer1)) } else { todo.append(c.file) }
         }
         if !reusedEntries.isEmpty {
             progress("复用 \(reusedEntries.count) 张未变照片，分析 \(todo.count) 张...")
@@ -308,12 +347,22 @@ enum AnalysisEngine {
         // 这一次列出来、没进 photos 的（取消时还没轮到的、解码失败的）也记下 id：id 记忆不跟着「这次分析完了哪些」走
         // （PhotoIDMemory.swift 的 idOnlyKey），不然沿用下来的 id 掉出去一次，下一次就按撞名规矩重新起名。
         let idOnly = photos.filter { manifestByID[$0.stem] == nil }.map { file -> [String: Any] in
-            ["id": file.stem, "raw_path": file.primaryURL.path, "decode_path": file.decodeURL.path]
+            var row: [String: Any] = ["id": file.stem, "raw_path": file.primaryURL.path, "decode_path": file.decodeURL.path]
+            // 分析时的样子也带着（取消时没轮到的），下次照样认得出换没换过。
+            if !replaced.contains(file.stem), let shot = previousIDs.shots[file.stem] {
+                row["src_size"] = shot.size
+                row["capture_time"] = shot.captureTime
+            }
+            return row
         }
+        let current = Set(photos.map(\.stem))
+        let gone = previousIDs.shots.keys.allSatisfy(current.contains) ? []
+            : previousIDs.goneRows(current: current, recorded: SessionRecords.recordedIDs(in: dataDir))
         // Written even when cancelled: 2900 finished photos of a 3000-photo shoot
         // used to be thrown away (previews on disk, no JSON rows), so the next
         // run redid all of them. Now they become reusable entries.
-        try writeManifest(orderedIds.compactMap { manifestByID[$0] }, idOnly: idOnly, photoDir: photoDir, dataDir: dataDir)
+        try writeManifest(orderedIds.compactMap { manifestByID[$0] }, idOnly: idOnly, gone: gone,
+                          skipped: scanned.skipped, photoDir: photoDir, dataDir: dataDir)
         try writeLayer1(orderedIds.compactMap { layer1ByID[$0] }, dataDir: dataDir)
         let corrupt = orderedIds.filter { layer1ByID[$0]?["file_corrupt"] as? Bool == true }
         let regeneratedIDs = missing.filter { regenerated[$0] }.map { candidates[$0].file.stem }
@@ -321,7 +370,38 @@ enum AnalysisEngine {
         return Summary(analyzed: completed.count, reused: reusedFinal.count,
                        failed: failed, corrupt: corrupt, cancelled: cancelled,
                        previewsWritten: orderedIds.filter(written.contains),
-                       refound: photos.filter(\.refound).map(\.stem))
+                       refound: photos.filter(\.refound).map(\.stem),
+                       brokenPair: orderedIds.filter { manifestByID[$0]?["broken_jpg_path"] != nil },
+                       skippedFolders: scanned.skipped,
+                       replaced: photos.map(\.stem).filter(replaced.contains), replacedBackup: replacedBackup)
+    }
+
+    /// 上一次的分析结果还能不能接着用：能用返回这次该记的解码文件（平常是 decodeURL，配对那张坏了、从 RAW 解的是 RAW），
+    /// nil = 要重新分析。顺手把老结果缺的文件完整性补上。
+    private static func reusableSource(_ file: ImageLoader.PhotoFile, manifest m: [String: Any],
+                                       layer1 l1: inout [String: Any]) -> URL? {
+        func unchanged(_ url: URL, mtime: String, size: String) -> Bool {
+            guard let saved = l1[mtime] as? Double, let current = ImageLoader.FileStamp.of(url),
+                  abs(saved - current.mtime) < 1.0 else { return false }
+            // Entries written before src_size existed match on mtime alone.
+            return (l1[size] as? Int).map { $0 == current.size } ?? true
+        }
+        // 上次配对那张坏了、从 RAW 解的：RAW 和坏的那张都没变才接着用（重新拷了一张好的 = 重新分析）。
+        if m["broken_jpg_path"] != nil {
+            guard file.isRawPair, unchanged(file.primaryURL, mtime: "src_mtime", size: "src_size"),
+                  unchanged(file.decodeURL, mtime: "broken_jpg_mtime", size: "broken_jpg_size") else { return nil }
+            return file.primaryURL
+        }
+        guard unchanged(file.decodeURL, mtime: "src_mtime", size: "src_size") else { return nil }
+        // 旧版本分析的没查过文件完整性：补查一次（只读结尾 / 盒子和块的头），之后就记在结果里了。PNG / HEIF 以前不认
+        // 截断、记的是 false：不为它升 analysis_version，复用时再查一遍。
+        let jpeg = ["jpg", "jpeg"].contains(file.decodeURL.pathExtension.lowercased())
+        if l1["file_corrupt"] == nil || (!jpeg && l1["file_corrupt"] as? Bool != true) {
+            l1["file_corrupt"] = ImageLoader.fileTruncated(file.decodeURL)
+        }
+        // RAW 配对、以前拿坏的那张判了「文件损坏」的：重新分析，改从 RAW 解。
+        if file.isRawPair, l1["file_corrupt"] as? Bool == true { return nil }
+        return file.decodeURL
     }
 
     // MARK: - Per-photo
@@ -332,25 +412,40 @@ enum AnalysisEngine {
         // that is still being copied from the card (the missing part comes out
         // gray, no error) and the mtime settles afterwards, so that gray frame
         // would be reused forever. A stamp that moved means "not this time".
-        guard let stampBefore = ImageLoader.FileStamp.of(file.decodeURL),
-              let loaded = ImageLoader.load(file.decodeURL),
-              let stampAfter = ImageLoader.FileStamp.of(file.decodeURL),
-              stampAfter == stampBefore else {
-            return nil
+        func stableLoad(_ url: URL) -> (loaded: ImageLoader.Loaded, stamp: ImageLoader.FileStamp)? {
+            guard let before = ImageLoader.FileStamp.of(url),
+                  let loaded = ImageLoader.load(url),
+                  let after = ImageLoader.FileStamp.of(url),
+                  after == before else { return nil }
+            return (loaded, after)
         }
+        var decodeURL = file.decodeURL
+        var decoded = stableLoad(decodeURL)
+        var brokenPair: (path: String, stamp: ImageLoader.FileStamp)?
+        // RAW 配的那张 JPG / HEIF 坏了（截断、0 字节、解不开）：从 RAW 解，判决按画面来，不能因为它坏了把好 RAW 判废、
+        // 移走。RAW 也解不开 = 这张不进网格，两个文件都不碰。
+        if file.isRawPair, decoded == nil || ImageLoader.fileTruncated(file.decodeURL),
+           let stamp = ImageLoader.FileStamp.of(file.decodeURL) {
+            brokenPair = (file.decodeURL.path, stamp)
+            decodeURL = file.primaryURL
+            decoded = stableLoad(decodeURL)
+        }
+        guard let decoded else { return nil }
+        let loaded = decoded.loaded
+        let stampAfter = decoded.stamp
 
         let id = file.stem
         let previewURL = previewDir.appendingPathComponent("\(id).jpg")
         // No preview = a gray cell in the grid and a photo the VLM can't see;
         // count it as failed instead of pretending.
-        guard ImageLoader.savePreview(loaded.image, to: previewURL) else { return nil }
+        guard ImageLoader.savePreview(loaded.display, to: previewURL) else { return nil }
 
         // Vision 先跑：曝光要按主体区域（人脸 → 头 + 上半身）算，得先知道脸在哪。RGBA / 灰度图都在它之后
         // 才分配，Vision 跑的时候手里只有分析图，峰值内存不比以前高。
         let vision = FaceAnalyzer.analyze(in: loaded.image)
         let face = vision.face
         // 合影小脸在原图分辨率上重量 EAR（没有这种脸的照片不解原图，零开销）。
-        let subjectFaces = face.map { FaceAnalyzer.refineSmallFaces($0.subjectFaces, decodeURL: file.decodeURL) } ?? []
+        let subjectFaces = face.map { FaceAnalyzer.refineSmallFaces($0.subjectFaces, decodeURL: decodeURL) } ?? []
         let regions = FaceAnalyzer.exposureRegions(subjectFaces)
 
         // The RGBA buffer (~38MB) is only needed for the pixel metrics; scope
@@ -386,10 +481,10 @@ enum AnalysisEngine {
         let frameHist = Metrics.lumaHistogram(gray: gray, width: width, height: height)
         let faceHist = Metrics.lumaHistogram(gray: gray, width: width, height: height,
                                              spans: Metrics.spans(of: regions.faces, width: width, height: height))
-        // 截断的 JPEG 解码不报错（缺的补灰，人脸在上半截照样认得出），不查就会被当好片、甚至提名精选。
-        // 只看文件结束标记，不看解出来的图有没有整条纯灰：灰底棚拍、加了灰边的导出图也是整条 128 灰，
-        // 会被冤成「文件损坏」，还叫人别格式化卡（审查发现）。截断的那些 EOI 检查已经全认得出。
-        let fileCorrupt = ImageLoader.jpegTruncated(file.decodeURL)
+        // 截断的 JPEG / PNG / HEIF 解码不报错（缺的补灰、补黑，人脸在上半截照样认得出），不查就会被当好片、甚至提名精选。
+        // 只看文件结构，不看解出来的图有没有整条纯灰：灰底棚拍、加了灰边的导出图也是整条 128 灰，
+        // 会被冤成「文件损坏」，还叫人别格式化卡（审查发现）。截断的那些结构检查已经认得出。
+        let fileCorrupt = ImageLoader.fileTruncated(decodeURL)
 
         // Sharpness ladder: eye+brow band (where focus is judged, hair and
         // background excluded) → mouth (only when the eyes' landmarks are
@@ -443,7 +538,7 @@ enum AnalysisEngine {
             // The RAW half of a RAW+JPEG pair when both exist — where the XMP
             // sidecar belongs, since Lightroom masters the pair on the RAW.
             rawPath: file.primaryURL.path,
-            decodePath: file.decodeURL.path,
+            decodePath: decodeURL.path,
             // Absolute path: the data dir lives in Application Support now, so
             // "relative to the Python project cwd" no longer means anything.
             previewRelPath: previewURL.path,
@@ -479,7 +574,10 @@ enum AnalysisEngine {
             elapsedSec: Date().timeIntervalSince(start),
             srcMtime: stampAfter.mtime,
             srcSize: stampAfter.size,
-            fileCorrupt: fileCorrupt
+            fileCorrupt: fileCorrupt,
+            brokenPairPath: brokenPair?.path,
+            brokenPairStamp: brokenPair?.stamp,
+            rawStamp: file.isRawPair ? ImageLoader.FileStamp.of(file.primaryURL) : nil
         )
     }
 
@@ -555,7 +653,7 @@ enum AnalysisEngine {
     }()
 
     private static func manifestEntry(_ p: PhotoAnalysis) -> [String: Any] {
-        [
+        var entry: [String: Any] = [
             "id": p.id,
             "raw_path": p.rawPath,
             "decode_path": p.decodePath,
@@ -573,16 +671,20 @@ enum AnalysisEngine {
                 "lens": p.lensModel as Any,
             ],
         ]
+        if let broken = p.brokenPairPath { entry["broken_jpg_path"] = broken }
+        return entry
     }
 
     private static func layer1Entry(_ p: PhotoAnalysis) -> [String: Any] {
-        [
+        var entry: [String: Any] = [
             "id": p.id,
             "phash": Metrics.phashHex(p.phash),
             "capture_time": p.captureTime.map(isoFormatter.string(from:)) as Any,
             "capture_subsec": p.captureSubsec,
             "src_mtime": p.srcMtime as Any,
             "src_size": p.srcSize as Any,
+            // 预览是按认过色彩的图做的（CameraColor）：没有这个键的是旧版本做的，复用时查一次。
+            "preview_color": true,
             "face_found": p.faceFound,
             "eye_closed": p.eyeClosed as Any,
             // Vision path reports eye-aspect-ratio (LOWER = more closed), unlike
@@ -613,13 +715,27 @@ enum AnalysisEngine {
             "burst_group": p.burstGroup,
             "file_corrupt": p.fileCorrupt,
         ]
+        if let stamp = p.brokenPairStamp {
+            entry["broken_jpg_size"] = stamp.size
+            entry["broken_jpg_mtime"] = stamp.mtime
+        }
+        if let stamp = p.rawStamp {
+            entry["raw_size"] = stamp.size
+            entry["raw_mtime"] = stamp.mtime
+        }
+        return entry
     }
 
-    private static func writeManifest(_ entries: [[String: Any]], idOnly: [[String: Any]],
-                                      photoDir: URL, dataDir: URL) throws {
+    private static func writeManifest(_ entries: [[String: Any]], idOnly: [[String: Any]], gone: [[String: Any]],
+                                      skipped: [ImageLoader.SkippedFolder], photoDir: URL, dataDir: URL) throws {
         var manifest: [String: Any] = ["photo_dir": photoDir.path, "photos": entries]
         // 和 photos 同一次原子写：两份不会一新一旧。没有就不写这个键（平常整场都分析完了）。
         if !idOnly.isEmpty { manifest[ImageLoader.PreviousIDs.idOnlyKey] = idOnly }
+        if !gone.isEmpty { manifest[ImageLoader.PreviousIDs.goneKey] = gone }
+        // 没读进来的子文件夹也记着：重开这一场状态栏照样说得出来。
+        if !skipped.isEmpty {
+            manifest["skipped_folders"] = skipped.map { ["path": $0.path, "reason": $0.reason.rawValue] }
+        }
         let data = try JSONSerialization.data(withJSONObject: manifest, options: [.prettyPrinted, .sortedKeys])
         // .atomic: 一场 3000 张的 manifest 要写好一会儿，中途被强退/断电会留下截断的
         // JSON —— 下次启动网格全空，而且整批要重新分析。

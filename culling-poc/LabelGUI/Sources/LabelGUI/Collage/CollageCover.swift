@@ -184,7 +184,7 @@ enum CollageCover {
         res.window.hitsBystander = CollageCrop.overlap(res.window.rect, people) > 0.0005
     }
 
-    /// 测试用：清掉决定缓存。
+    /// 清掉决定缓存（测试、原图换过内容时）。
     static func purge() {
         lock.lock()
         cache.removeAll()

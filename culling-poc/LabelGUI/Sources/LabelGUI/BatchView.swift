@@ -885,7 +885,19 @@ struct BatchView: View {
             if let corrupt = store.reasonCounts["文件损坏"] {
                 Label("\(corrupt) 张文件损坏", systemImage: "exclamationmark.triangle")
                     .font(.caption).foregroundStyle(AppPalette.warning).lineLimit(1)
-                    .help("这 \(corrupt) 张文件不完整 (JPEG 结尾缺失、解出来缺的那截是灰的，多半是读卡出错或拷贝中断)，已判废片。卡先别格式化，从卡上重新拷一次再分析")
+                    .help("这 \(corrupt) 张文件不完整 (没写完整、解出来缺的那截是灰的，多半是读卡出错或拷贝中断)，已判废片。卡先别格式化，从卡上重新拷一次再分析")
+            }
+            // RAW+JPG 里只是 JPG 坏了：按 RAW 判的、没判废，可这张卡上的拷贝出过错 —— 也一直挂着。
+            if !store.brokenPairNames.isEmpty {
+                Label("\(store.brokenPairNames.count) 张 JPG 坏了（RAW 可用）", systemImage: "exclamationmark.triangle")
+                    .font(.caption).foregroundStyle(AppPalette.warning).lineLimit(1)
+                    .help(brokenPairHelp)
+            }
+            // 读不了的、链接进来的子文件夹：里面的照片根本没列进来，不说的话看着像「全分析完了」。
+            if !store.skippedFolders.isEmpty {
+                Label("\(store.skippedFolders.count) 个子文件夹没读", systemImage: "folder.badge.questionmark")
+                    .font(.caption).foregroundStyle(AppPalette.warning).lineLimit(1)
+                    .help(skippedFoldersHelp)
             }
             // 章节警告收成一条：长场次里几十章，一条一个会把状态栏挤爆。全文在提示里，时间轴上有三角标。
             if let first = store.chapterWarnings.first {
@@ -973,9 +985,15 @@ struct BatchView: View {
             DeliveryOptionsSection(options: options, namePreview: preview)
             JPEGPresetSection(presets: jpegPresets, options: options)
             Toggle("覆盖已存在的同名文件", isOn: $jpegOverwrite)
-                .help("关闭时目标里已有同名文件就另存为 -2、-3，旧文件不动 (防止覆盖客户已精修的文件)")
+                .help("关闭时旧文件一个不动 (防止覆盖客户已精修的文件)：目标里有上次导出的照片，这次放进里面的新文件夹；" +
+                      "别的同名文件另存为 -2、-3")
             Text(jpegPresets.countLine(count))
                 .font(.caption).foregroundStyle(AppPalette.secondary)
+            if let note = store.jpegPreviousNote(options: options.wrappedValue, sets: jpegPresets.checkedSets,
+                                                 includeUsable: jpegIncludeUsable, ids: jpegScopeIDs(scope),
+                                                 overwrite: jpegOverwrite) {
+                Text(note).font(.caption).foregroundStyle(AppPalette.warning).fixedSize(horizontal: false, vertical: true)
+            }
             HStack {
                 Spacer()
                 Button("取消") { showJPEGSheet = false }
@@ -1961,6 +1979,17 @@ struct BatchView: View {
         let list = names.prefix(10).joined(separator: "、") + (n > 10 ? " 等" : "")
         let why = "文件夹里有 \(n) 张照片不在网格里：解不开（文件损坏、格式不支持、分析时还在拷贝），或者上次分析取消时还没轮到。"
         return why + "点「重新分析」再试一次（没变的照片直接复用）。" + list
+    }
+
+    private var brokenPairHelp: String {
+        let names = store.brokenPairNames
+        let list = FailureNames.list(names, unit: "张")
+        let what = "这 \(names.count) 张的 JPG 坏了（不完整、是空的或打不开），RAW 可用：判决是按 RAW 的画面做的。"
+        return what + "卡先别格式化，从卡上重新拷一次。" + list
+    }
+
+    private var skippedFoldersHelp: String {
+        ImageLoader.SkippedFolder.note(store.skippedFolders) ?? ""
     }
 
     /// 文件夹菜单里的「废片移到废纸篓」（优化分析 NU5 以前在「导出」菜单最底下）。
@@ -3292,7 +3321,7 @@ struct BatchView: View {
         // 不悄悄发出去一张没水印的。
         let watermark = proofWatermarkOn ? proofWatermark?() : nil
         if proofWatermarkOn, proofWatermark != nil, watermark == nil {
-            store.lastError = "「带水印」开着，可水印页没有签名也没开文字：先去水印页选签名图，或者把「带水印」关掉"
+            store.lastError = "「带水印」开着，可水印页没有能画的签名或文字（没选签名图、签名图读不到都算）：去水印页看一下，或者把「带水印」关掉"
             return
         }
         modalPanelOpen = true      // 存储卡导完别在保存面板开着时切场次（导出的会变成新场次的）
@@ -3338,7 +3367,7 @@ struct BatchView: View {
                 Divider()
                 // 水印页没签名也没文字：开不了（已经开着的照样能关）。
                 let available = proofWatermark() != nil
-                Toggle(available ? "带水印（用水印页的签名）" : "带水印（水印页还没有签名或文字）", isOn: $proofWatermarkOn)
+                Toggle(available ? "带水印（用水印页的签名）" : "带水印（水印页没有能用的签名或文字）", isOn: $proofWatermarkOn)
                     .disabled(!available && !proofWatermarkOn)
                     .help("每张小样左下角淡淡地压一个水印页的签名 / 文字（不平铺、不挡脸，右上角留给客户点的 ♥）；" +
                           "只画在确认表里，预览和原片都不动。相框、画布比例不带过来")
@@ -3421,7 +3450,8 @@ struct BatchView: View {
             panel.allowsMultipleSelection = false
             panel.prompt = "导出到此文件夹"
             panel.message = "不能选拍摄文件夹里面（勾了覆盖会换掉原片，下次分析也会当成新照片）；" +
-                "拍摄文件夹下的「\(ImageLoader.jpegExportSubfolder)」可以"
+                "拍摄文件夹下的「\(ImageLoader.jpegExportSubfolder)」可以。" +
+                (jpegOverwrite ? "" : "里面有上次导出的照片时，会在里面新建文件夹放这次的")
             panel.directoryURL = store.photoDir
             guard panel.runModal() == .OK, let url = panel.url else { return }
             folder = url
@@ -4213,7 +4243,7 @@ enum ThumbCache {
         // 以前只喂已经转正的预览图，没这个键也没事。SharpImageView 现在直接喂
         // 相机原文件（带 EXIF 方向），不转的话竖拍先正着出预览、再横着换上
         // 清晰版，分析框还画错轴。对预览图是无操作。
-        guard let cg = UprightDecode.thumbnail(source, maxPixel: maxPixel) else { return nil }
+        guard let cg = UprightDecode.thumbnail(source, url: URL(fileURLWithPath: path), maxPixel: maxPixel) else { return nil }
         return NSImage(cgImage: cg, size: NSSize(width: cg.width, height: cg.height))
     }
 }
@@ -4592,8 +4622,9 @@ enum FullResCache {
     static func load(path: String) -> NSImage? {
         if let hit = cache.object(forKey: path as NSString) { return hit }
         // 20000 = 不设上限。竖拍走 UprightDecode 的 vImage 转正（和 ImageIO 带变换逐字节一样，4000 万像素少 ~0.15 s CPU）。
-        guard let source = CGImageSourceCreateWithURL(URL(fileURLWithPath: path) as CFURL, nil),
-              let cg = UprightDecode.thumbnail(source, maxPixel: 20000) else { return nil }
+        let url = URL(fileURLWithPath: path)
+        guard let source = CGImageSourceCreateWithURL(url as CFURL, nil),
+              let cg = UprightDecode.thumbnail(source, url: url, maxPixel: 20000) else { return nil }
         let image = NSImage(cgImage: cg, size: NSSize(width: cg.width, height: cg.height))
         cache.setObject(image, forKey: path as NSString, cost: cg.width * cg.height * 4)
         return image

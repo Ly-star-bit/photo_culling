@@ -11,6 +11,7 @@ import UniformTypeIdentifiers
 ///   读不全的写法（rdf:resource、非 rdf:li 上的 xml:lang、坏文件）宁可这张不写（nil）；
 /// - 同名另存（DeliveryNaming.plan，水印批量和导出 JPG 共用）：目标里已有的另存 -2，批内大小写不同也算重名；
 /// - 截断 JPEG（ImageLoader.jpegTruncated）：最后 64KB 的快路径、按段扫描、动态照片的尾巴、EXIF 缩略图里的 FF D9、后缀；
+///   PNG 看结尾的 IEND、HEIF 看盒子长度有没有超出文件（ImageLoader.fileTruncated），尾随数据不算；
 /// - 同一个文件（WatermarkEngine.isSameFile）：. 和 ..、经过符号链接的目录、硬链接、大小写不同；
 /// - 去 GPS 两条路（BatchStore.writeJPEG、WatermarkEngine.export），GPS 写在 EXIF 里、只写在 XMP 包里都试；
 ///   不去 GPS 的对照组 GPS 要还在（证明这里查得出来），拍摄时间、机型这些不跟着去掉。
@@ -43,7 +44,7 @@ enum DeliverySelfTest {
         xmpCases(t)
         print("== 同名另存（DeliveryNaming.plan）")
         namingCases(work.appendingPathComponent("naming"), t)
-        print("== 截断 JPEG（ImageLoader.jpegTruncated）")
+        print("== 截断 JPEG / PNG / HEIF（ImageLoader.fileTruncated）")
         truncationCases(work.appendingPathComponent("trunc"), t)
         print("== 同一个文件（WatermarkEngine.isSameFile）")
         sameFileCases(work.appendingPathComponent("same"), t)
@@ -342,6 +343,49 @@ enum DeliverySelfTest {
         png.append(Data(repeating: 0, count: 70_000))
         t.check(!probe("png-named.jpg", png), "叫 .jpg 其实不是 JPEG（看不懂的结构）→ 不算截断")
         t.check(!probe("four.jpg", Data([0xFF, 0xD8, 0xFF, 0xDA])), "不到 5 字节的 → 不算截断")
+        pngAndHEIFCases(dir, t)
+    }
+
+    /// PNG 看结尾的 IEND，HEIF 看盒子长度有没有超出文件（ImageLoader.fileTruncated）。HEIF 用手搭的盒子结构（虚拟机上
+    /// 不一定编得出 HEIC）。
+    private static func pngAndHEIFCases(_ dir: URL, _ t: Tally) {
+        let fm = FileManager.default
+        func probe(_ name: String, _ data: Data) -> Bool {
+            let url = dir.appendingPathComponent(name)
+            fm.createFile(atPath: url.path, contents: data)
+            return ImageLoader.fileTruncated(url)
+        }
+        let png = NSMutableData()
+        if let jpeg = noiseJPEG(width: 300, height: 200, seed: 7),
+           let source = CGImageSourceCreateWithData(jpeg as CFData, nil),
+           let image = CGImageSourceCreateImageAtIndex(source, 0, nil),
+           let dest = CGImageDestinationCreateWithData(png as CFMutableData, UTType.png.identifier as CFString, 1, nil) {
+            CGImageDestinationAddImage(dest, image, nil)
+            _ = CGImageDestinationFinalize(dest)
+        }
+        let whole = png as Data
+        t.check(whole.count > 10_000, "前提：编得出一张 PNG")
+        t.check(!probe("ok.png", whole), "完整的 PNG → 完整")
+        t.check(!probe("tail.png", whole + Data(repeating: 0x11, count: 200_000)), "IEND 后面接了 200KB 别的东西 → 完整")
+        t.check(probe("cut.png", Data(whole.prefix(whole.count * 6 / 10))), "截掉后 40% 的 PNG → 截断")
+        t.check(probe("noend.png", Data(whole.dropLast(12))), "只少了结尾 IEND 的 PNG → 截断")
+
+        func box(_ type: String, _ payload: Int) -> Data {
+            let size = UInt32(8 + payload)
+            var out = Data([24, 16, 8, 0].map { UInt8(truncatingIfNeeded: size >> UInt32($0)) })
+            out.append(Data(type.utf8))
+            out.append(Data(repeating: 0x5A, count: payload))
+            return out
+        }
+        let head = box("ftyp", 16) + box("meta", 300)
+        let heic = head + box("mdat", 4000)
+        t.check(!probe("ok.heic", heic), "盒子长度都对得上的 HEIF → 完整")
+        t.check(!probe("tail.heic", heic + Data("厂商在后面接的一段东西".utf8)), "图后面接了别的东西 → 完整")
+        t.check(!probe("zeros.HEIC", heic + Data(count: 70_000)), "后面补了一串 0 → 完整")
+        t.check(probe("cut.heic", Data(heic.prefix(heic.count / 2))), "mdat 超出文件 → 截断")
+        t.check(probe("cut-meta.hif", Data(head.prefix(100))), "meta 超出文件 → 截断")
+        t.check(probe("cut-header.heif", head + Data([0, 0, 15])), "只剩半个盒子头、图的数据没见着 → 截断")
+        t.check(!probe("other.heic", Data(repeating: 0x41, count: 4000)), "开头不是 ftyp 的看不懂 → 不算截断")
     }
 
     // MARK: - 同一个文件

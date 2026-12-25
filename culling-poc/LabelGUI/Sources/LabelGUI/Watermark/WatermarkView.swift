@@ -32,6 +32,7 @@ struct WatermarkView: View {
         }
         .shortcutsHotkey(isPresented: $showShortcuts)
         .appTheme()
+        .onAppear { store.reloadSignatureIfNeeded() }
     }
 
     // MARK: - 顶栏
@@ -160,6 +161,20 @@ struct WatermarkView: View {
                 .help(refusal.safeFolder.path)
             }
             missingNotice
+            // 升级后导出目录按场次分开记：这一场还没选过时，说一声以前导到哪。
+            if let legacy = store.legacyOutputHint {
+                Text("以前导到 \(legacy.lastPathComponent)")
+                    .font(.caption)
+                    .foregroundStyle(AppPalette.secondary)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                    .help("现在导出目录按场次分开记，这一场默认导到自己的「水印导出/」。以前导到：\(legacy.path)")
+                Button("改用") {
+                    store.chooseOutputDir(legacy, shootDir: batchStore.photoDir, sessions: batchStore.recentSessions)
+                }
+                .controlSize(.small)
+                .help(legacy.path)
+            }
             Spacer()
             if let notice = store.notice {
                 Text(notice).font(.caption).foregroundStyle(AppPalette.secondary)

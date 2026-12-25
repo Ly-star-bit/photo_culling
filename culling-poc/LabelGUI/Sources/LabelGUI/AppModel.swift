@@ -1,5 +1,6 @@
 import Foundation
 import Combine
+import AppKit
 
 /// 窗口里的四个 tab。
 enum AppTab: Hashable {
@@ -48,6 +49,7 @@ final class AppModel: ObservableObject {
     private var tabWatch: AnyCancellable?
 
     /// 批量页切场次 → 拼图工程跟着换。
+    private var activationWatch: NSObjectProtocol?
     private var photoDirWatch: AnyCancellable?
     /// 拼图里在用的照片 → 批量页（「废片移到废纸篓」默认不动它们）。
     private var collageInUseWatch: AnyCancellable?
@@ -82,6 +84,10 @@ final class AppModel: ObservableObject {
         watermark.recordDeliveries(into: batch)
         // 批量页这一场开在存储卡上时，水印副本也不写到卡上（审查 S07）。
         watermark.cardRefusal = { [weak batch] in batch?.cardDestinationRefusal($0) }
+        // 导出目录按场次记：批量页开着的那一场装着的照片算那一场（子文件夹里的也算）。
+        watermark.sessionShoot = { [weak batch] photo in
+            batch?.photoDir.flatMap { ExportFolderGuard.isInside(photo.path, $0) ? $0 : nil }
+        }
         let collage = CollageStore(dataDir: dataDir)
         let model = AppModel(batch: batch, labels: labels, cardCenter: cardCenter,
                              watermark: watermark, collage: collage)
@@ -99,6 +105,12 @@ final class AppModel: ObservableObject {
         // 拼图工程启动起就挂到当前场次上（以前要等第一次点开拼图 tab），之后每次切场次跟着换：
         // 不点开拼图 tab，拼图工程也是这一场的。
         model.ensureCollageAttached()
+        // 去别的软件修完图切回来：原图被覆盖保存过的重做预览（只比指纹，没变的不动）。
+        model.activationWatch = NotificationCenter.default.addObserver(
+            forName: NSApplication.didBecomeActiveNotification, object: nil, queue: .main
+        ) { [weak batch] _ in
+            MainActor.assumeIsolated { batch?.refreshReplacedSources() }
+        }
         // receive(on:) 不能省：@Published 在赋值之前就发，回调里直接读 batch.sessionDir 拿到的还是上一场。
         model.photoDirWatch = batch.$photoDir.dropFirst()
             .receive(on: DispatchQueue.main)

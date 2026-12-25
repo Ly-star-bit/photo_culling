@@ -35,9 +35,16 @@ import UniformTypeIdentifiers
 /// （--delivery-selftest「转正解码：调用点」逐处核对）。没接：分析的 3072（ImageLoader.load，不是整除档，换了也走老路）、
 /// RAW 内嵌预览那条（FromImageIfAbsent，不是同一组参数）。
 enum UprightDecode {
-    /// 解到长边不超过 `maxPixel`、按 EXIF 方向转正。和 ImageIO 的
+    /// 解到长边不超过 `maxPixel`、按 EXIF 方向转正、色彩按相机的意思认（见 CameraColor；`url` = `source` 读的那个
+    /// 文件）。像素和 ImageIO 的
     /// `[FromImageAlways: true, ThumbnailMaxPixelSize: maxPixel, WithTransform: true]` 缩略图逐字节一样。
-    static func thumbnail(_ source: CGImageSource, maxPixel: Int) -> CGImage? {
+    static func thumbnail(_ source: CGImageSource, url: URL, maxPixel: Int) -> CGImage? {
+        guard let image = pixels(source, maxPixel: maxPixel) else { return nil }
+        return SharpRenderer.retagged(image, as: CameraColor.assumed(url: url, source: source))
+    }
+
+    /// 同上但色彩标签照 ImageIO 解的，不认相机的 Adobe RGB。只给分析量指标用：像素一变，判决就可能跟着变。
+    static func pixels(_ source: CGImageSource, maxPixel: Int) -> CGImage? {
         if let image = rotated(source, maxPixel: maxPixel) {
             taken.bump()
             return image

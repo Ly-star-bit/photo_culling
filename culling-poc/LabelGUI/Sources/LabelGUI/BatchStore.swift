@@ -127,6 +127,8 @@ struct BatchItem: Identifiable, Equatable {
     var order: Int = 0
     /// JPEG 截断（读卡出错、拷贝中断，解出来缺的那截是灰的）：带「文件损坏」判废片，复审也不送。
     var fileCorrupt = false
+    /// RAW 配的 JPG / HEIF 坏了、这张是从 RAW 解的：坏的那个文件在哪（移废片时跟着 RAW 走）。nil = 没有这回事。
+    var brokenPairPath: String? = nil
     /// 欠曝 / 过曝的依据（0–255 亮度）：主体脸的中位数（没有脸 = nil），整张的中位数和 p99。
     /// 老版本分析的全是 nil = 不判。
     var faceLuma: Double?
@@ -141,6 +143,8 @@ struct BatchItem: Identifiable, Equatable {
     /// 老版本分析的没有 = nil，判决和直方图按锐度折算（BatchStore.focusValue）。sharpness 照旧管排序、近似重复组里比谁更清楚。
     var focus: Double? = nil
 
+    /// 老版本分析的 RAW+JPG、按坏掉的那张 JPG 判了「文件损坏」：RAW 从没看过，移废片不能把它带走（重新分析就改从 RAW 看）。
+    var judgedFromBrokenPair: Bool { fileCorrupt && ImageLoader.isRawPair(raw: rawPath, decode: decodePath) }
     /// Below the safety-shutter rule — motion blur likely; info badge, not a reject.
     var slowShutter: Bool { exif?.slowShutter ?? false }
     /// Noticeably tilted horizon; info badge, not a reject (Vision guesses on
@@ -1591,11 +1595,22 @@ final class BatchStore: ObservableObject {
         }
         guard !hasManifest(givenKey), let target = SessionLocation.identity(folder.path) else { return nil }
         let volume = SessionLocation.volumeUUID(of: folder)
-        for entry in recentSessions where entry.key != givenKey {
+        func pointsHere(_ entry: SessionEntry) -> Bool {
             guard let bookmark = entry.bookmark, hasManifest(entry.key),
                   SessionLocation.bookmarkVolumeUUID(bookmark) == volume,
-                  let resolved = SessionLocation.resolveQuietly(bookmark),
-                  SessionLocation.identity(resolved.path) == target else { continue }
+                  let resolved = SessionLocation.resolveQuietly(bookmark) else { return false }
+            return SessionLocation.identity(resolved.path) == target
+        }
+        for entry in recentSessions where entry.key != givenKey {
+            if pointsHere(entry) { return entry }
+        }
+        // 掉出「最近场次」的：另存的全量书签里找，判据和上面一样。隔得久了，那个文件夹可能早换了内容（固定的工作文件夹
+        // 反复用），再抽查一遍照片还对得上才认。
+        let listed = Set(recentSessions.map(\.key))
+        for entry in SessionBookmarks.load(dataDir: dataDir) where entry.key != givenKey && !listed.contains(entry.key) {
+            guard pointsHere(entry),
+                  SessionLocation.relocationCheck(sessionDir: sessions.appendingPathComponent(entry.key),
+                                                  under: folder)?.accepted == true else { continue }
             return entry
         }
         return nil
@@ -1746,7 +1761,38 @@ final class BatchStore: ObservableObject {
         if !items.isEmpty { touchSessionIndex() }
         refreshSessionAvailability()
         postResultsChanged(previewsChanged: false)
+        // 实时桥开的不读原图（原图在受保护位置时会弹授权框）；人回到 app 时照样比。
+        if followBookmark && refreshesSourcesOnOpen { refreshReplacedSources() }
         return true
+    }
+
+    /// 打开场次时要不要顺手比一遍原图。命令行跑完就退、完成摘要打在 progressText 上，不在后台掺和
+    /// （拼图导出自己在开工前比）；自检要验这一条时自己打开。
+    var refreshesSourcesOnOpen = !AppRuntime.headless
+    /// 打开场次、回到 app 时在后台跑的那一遍（自检可以等它）。
+    private(set) var sourceRefresh: Task<Void, Never>?
+    private var sourceRefreshDir: URL?
+    /// 那一遍跑完了没有。
+    var sourceRefreshDone: Bool { sourceRefreshDir == nil }
+
+    /// 分析之后原图被同名覆盖保存过（修图存回）：按现在的文件重做预览（SourceRefresh），网格、拼图、水印页跟着换，
+    /// 状态栏说一句。判决、指标不动。没变的照片只 stat 一次。分析中不做（它自己会重做）。
+    func refreshReplacedSources() {
+        guard !isRunning, !items.isEmpty, sourceRefreshDir != sessionDir else { return }
+        let photos = items.map { SourceRefresh.Photo(id: $0.id, source: $0.decodePath, preview: $0.previewPath) }
+        let dir = sessionDir
+        sourceRefreshDir = dir
+        let before = progressText
+        sourceRefresh = Task { [weak self] in
+            let outcome = await Task.detached(priority: .utility) { SourceRefresh.run(photos, sessionDir: dir) }.value
+            guard let self else { return }
+            if self.sourceRefreshDir == dir { self.sourceRefreshDir = nil }
+            SourceRefresh.announce(outcome)
+            guard self.sessionDir == dir, !self.isRunning, let note = SourceRefresh.notice(outcome) else { return }
+            // 这中间别的操作写过状态栏（写 XMP、复制之类的完成摘要）：接在后面，别盖掉。
+            let current = self.progressText
+            self.progressText = current == before || current.isEmpty ? note : current + "；" + note
+        }
     }
 
     /// One notification for "results on disk changed". `previewsChanged` is
@@ -1968,6 +2014,7 @@ final class BatchStore: ObservableObject {
             photoCount: photoCount,
             bookmark: makeBookmark(for: folder)
         ), at: 0)
+        SessionBookmarks.record(index.entries, dataDir: dataDir)
         index.entries = Array(index.entries.prefix(15))
         if let data = try? index.encoded() { SessionFiles.writeLogged(data, to: indexPath) }
     }
@@ -2064,6 +2111,8 @@ final class BatchStore: ObservableObject {
             photoCount: items.count,
             bookmark: bookmark
         ), at: 0)
+        // 截断之前整份记进全量书签（第 16 场掉出菜单以后改了名也找得回来）。
+        SessionBookmarks.record(entries, dataDir: dataDir)
         recentSessions = Array(entries.prefix(15))
         saveSessionsIndex()
         pruneOrphanedSessions()
@@ -2211,6 +2260,8 @@ final class BatchStore: ObservableObject {
         // 移除当前这一场会清掉界面（内存里的判决跟着没了）：还有没存上的先拦住（审查 S01）。
         if isCurrent, !persistBeforeLeaving("移除这一场") { return }
         let freed = sessionSizes[entry.key]
+        // 判决还留着，书签也留着：以后文件夹改了名照样找得回来。
+        SessionBookmarks.record([entry], dataDir: dataDir)
         recentSessions.removeAll { $0.key == entry.key }
         saveSessionsIndex()
         if isCurrent {
@@ -2265,6 +2316,7 @@ final class BatchStore: ObservableObject {
             return false
         }
         recentSessions[index].bookmark = bookmark
+        SessionBookmarks.record([recentSessions[index]], dataDir: dataDir)
         saveSessionsIndex()
         // 这个文件夹自己也单独打开过（直接选它时新开的那一场）：两条都留在菜单里，说一声。
         let ownKey = Self.sessionKey(for: folder)
@@ -2302,6 +2354,7 @@ final class BatchStore: ObservableObject {
         for key in listed {
             try? FileManager.default.removeItem(at: dataDir.appendingPathComponent("sessions/\(key)"))
         }
+        SessionBookmarks.remove(listed, dataDir: dataDir)
         pruneOrphanedSessions(force: true)
         refreshSessionAvailability(force: true)
         progressText = "已清除 \(count) 条历史记录 (照片本身未动)"
@@ -3245,6 +3298,7 @@ final class BatchStore: ObservableObject {
             camera: a.cameraModel,
             bodySerial: a.bodySerial,
             fileCorrupt: a.fileCorrupt,
+            brokenPairPath: a.brokenPairPath,
             faceLuma: a.faceLuma,
             frameLuma: a.frameLuma,
             frameLumaP99: a.frameLumaP99,
@@ -3268,6 +3322,10 @@ final class BatchStore: ObservableObject {
         // replacements (flushProvisional swaps by id).
         provisionalBuffer = []
         provisionalCount = 0
+        // 分析之后换过原图的（开跑前比：分析会把 layer1 的指纹更新掉）。
+        let replacedSources = SourceRefresh.stale(items.map {
+            SourceRefresh.Photo(id: $0.id, source: $0.decodePath, preview: $0.previewPath)
+        }, sessionDir: sessionDir)
         // 分析前网格里每张的预览 / 原图路径：收尾时只清这里面重写了预览的（stalePreviewPaths）。
         let cachedPaths = Dictionary(items.map { ($0.id, [$0.previewPath, $0.decodePath]) },
                                      uniquingKeysWith: { first, _ in first })
@@ -3283,6 +3341,9 @@ final class BatchStore: ObservableObject {
             self?.progressText = message
             self?.progressFraction = fraction
         }
+        let dropReplaced: @MainActor @Sendable (Set<String>, URL?) -> Void = { [weak self] ids, backup in
+            self?.dropReplacedRecords(ids, backup: backup)
+        }
 
         Task.detached { [weak self] in
             defer { sleepGuard.end() }  // 所有出口都放掉防睡眠（审查 S05c）
@@ -3294,6 +3355,10 @@ final class BatchStore: ObservableObject {
             do {
                 summary = try AnalysisEngine.analyzeFolder(
                     dir, dataDir: data, cancel: flag,
+                    onReplaced: { ids, backup in
+                        // 等内存里的也拿掉了再往下分析：这中间你改一张判决，存盘会把刚拿掉的旧记录又写回去。
+                        DispatchQueue.main.sync { MainActor.assumeIsolated { dropReplaced(ids, backup) } }
+                    },
                     onPhoto: { analysis in
                         Task { @MainActor in showPhoto(analysis) }
                     }
@@ -3336,7 +3401,9 @@ final class BatchStore: ObservableObject {
                     if !summary.refound.isEmpty {
                         self.progressText += " · 认回 \(summary.refound.count) 张改了名的（改判、客户选中都还在）"
                     }
-                    if let note = Self.analysisProblemNote(failed: summary.failed, corrupt: summary.corrupt) {
+                    if let note = Self.analysisProblemNote(failed: summary.failed, corrupt: summary.corrupt,
+                                                           brokenPair: summary.brokenPair,
+                                                           skippedFolders: summary.skippedFolders) {
                         self.lastError = note
                     }
                 }
@@ -3346,6 +3413,9 @@ final class BatchStore: ObservableObject {
                 // 以前无条件 previewsChanged: true，网格收到就把四个图片缓存整份清掉、看得见的格子全部重解：
                 // 「重新分析」一张没重做、或者只新拷进 20 张也一样。现在只清真重写了预览的旧照片。
                 let stale = Self.stalePreviewPaths(before: cachedPaths, written: summary.previewsWritten)
+                // 原图换过、这次重新分析了的：记下现在的尺寸（拼图里记着的尺寸跟着换，SourceRefresh）。
+                let redone = Set(summary.previewsWritten)
+                SourceRefresh.record(replacedSources.filter { redone.contains($0.id) }, sessionDir: self.sessionDir)
                 // 在这里作废，不靠批量页的视图收通知：用户点了「重新分析」就去拼图页干别的时，批量页不在视图树里、收不到，
                 // 回来网格还是旧图（数值新、图旧）。键带代数，回到网格时那几格的 .task(id:) 换键、自己重解。
                 ThumbCache.invalidate(paths: stale)
@@ -3357,7 +3427,8 @@ final class BatchStore: ObservableObject {
     /// 分析跑完、有解不开 / 文件损坏的照片时状态栏那句（没有 = nil）。名单和别处的失败名单同一个写法：前 3 张、多了写
     /// 「等 N 张」（FailureNames.list，EC-08；以前这里前 5 张加「...」）。解不开的就是状态栏「N 张没进网格」数的那种（EC-01），
     /// 这里用同一个说法。坏文件照样在网格里（看得到缺的那截），判废片；要紧的是别把卡格式化了。
-    nonisolated static func analysisProblemNote(failed: [String], corrupt: [String]) -> String? {
+    nonisolated static func analysisProblemNote(failed: [String], corrupt: [String], brokenPair: [String] = [],
+                                                skippedFolders: [ImageLoader.SkippedFolder] = []) -> String? {
         // 拆开拼：一长串插值 + 三元在 CI 的 Xcode 16 上类型检查会慢。
         var problems: [String] = []
         if !failed.isEmpty {
@@ -3369,7 +3440,37 @@ final class BatchStore: ObservableObject {
             problems.append("\(corrupt.count) 张文件损坏 (不完整，可能读卡出错或拷贝中断)，已判废片: " + list
                             + " —— 卡先别格式化，从卡上重新拷一次")
         }
+        if !brokenPair.isEmpty {
+            let list = FailureNames.list(brokenPair, unit: "张")
+            problems.append("\(brokenPair.count) 张的 JPG 坏了 (不完整、是空的或打不开)，RAW 可用：按 RAW 的画面判的，没因此判废片: "
+                            + list + " —— 卡先别格式化，从卡上重新拷一次")
+        }
+        if let note = ImageLoader.SkippedFolder.note(skippedFolders) { problems.append(note) }
         return problems.isEmpty ? nil : problems.joined(separator: "；")
+    }
+
+    /// 重新分析认出「同一个路径换了别的照片」以后（盘上的旧记录引擎已经备份、拿掉了）：内存里的也拿掉，不然下一次存盘又写回去、
+    /// 套到新照片上。撤销记录一起清（⌘Z 会把旧改判撤回来）。
+    private func dropReplacedRecords(_ ids: Set<String>, backup: URL?) {
+        for id in ids {
+            overrides.removeValue(forKey: id)
+            acceptedIDs.remove(id)
+            aiOverrides.removeValue(forKey: id)
+            clientNotes.removeValue(forKey: id)
+            xmpState?.marks[id] = nil
+            xmpState?.foreign.remove(id)
+        }
+        clientPicks.subtract(ids)
+        if let shared = xmpState?.sharedSidecar { xmpState?.sharedSidecar = shared.filter { !ids.contains($0) } }
+        overrideUndoStack = []
+        items.removeAll { ids.contains($0.id) }
+        rebuildGroupSizes()
+        applyThresholds()
+        // 本来就什么都没记着的（没改过判、客户没选过）不用打扰。
+        guard let backup else { return }
+        addDataNotice("\(sessionLabel)里有 \(ids.count) 张是换过的新照片（同一个文件名，拍摄时间和大小都和上次分析的不一样，" +
+                      "\(FailureNames.list(ids.sorted(), unit: "张"))）：旧的改判、客户选中、备注没有套到它们上面。" +
+                      "旧记录另存在 \(backup.path)")
     }
 
     /// VLM judges only the photos that survive the CURRENT thresholds + manual
@@ -3669,6 +3770,10 @@ final class BatchStore: ObservableObject {
     /// 现在三样都算：photos 里没结果的、photos 里那一行解不开的（EC-03）、photos_without_results。按 manifest 的顺序，不重复。
     @Published private(set) var unparsedNames: [String] = []
     var unparsedCount: Int { unparsedNames.count }
+    /// RAW 配的 JPG / HEIF 坏了、按 RAW 判的那几张（状态栏常驻：关系到能不能格式化卡）。
+    @Published private(set) var brokenPairNames: [String] = []
+    /// 上一次分析没读进来的子文件夹（读不了的、链接进来的）：里面的照片这一场没算（状态栏常驻）。
+    @Published private(set) var skippedFolders: [ImageLoader.SkippedFolder] = []
 
     /// 没进网格的照片（纯函数，--session-input-selftest 直接测）：`loadedIDs` 是进了网格的。解不开、又认不出 id 的行记成「manifest 第 N 行」。
     nonisolated static func unparsedNames(manifest: Manifest, loadedIDs: Set<String>) -> [String] {
@@ -3703,6 +3808,8 @@ final class BatchStore: ObservableObject {
         guard let manifest else {
             items = []
             unparsedNames = []
+            brokenPairNames = []
+            skippedFolders = []
             rebuildGroupSizes()
             return
         }
@@ -3763,6 +3870,7 @@ final class BatchStore: ObservableObject {
             item.camera = photo.camera
             item.bodySerial = photo.bodySerial
             item.fileCorrupt = l1.fileCorrupt ?? false
+            item.brokenPairPath = photo.brokenJpgPath
             item.faceLuma = l1.faceLuma
             item.frameLuma = l1.frameLuma
             item.frameLumaP99 = l1.frameLumaP99
@@ -3777,6 +3885,8 @@ final class BatchStore: ObservableObject {
         Self.sort(&loaded, by: sortOrder)
         items = loaded
         unparsedNames = Self.unparsedNames(manifest: manifest, loadedIDs: Set(loaded.map(\.id)))
+        brokenPairNames = loaded.filter { $0.brokenPairPath != nil }.map(\.id)
+        skippedFolders = manifest.skippedFolders ?? []
         rebuildGroupSizes()
         backfillBodySerials(manifest.photos)
     }
@@ -5221,6 +5331,9 @@ final class BatchStore: ObservableObject {
 
     // MARK: - Trash rejects
 
+    /// 移废片时把一个文件放进废纸篓用的动作，nil = FileManager.trashItem。只给自检换掉（不往真的废纸篓里放东西）。
+    var trashMover: (@Sendable (URL) throws -> Void)?
+
     /// Moves every 废片's files to the TRASH (never permanent deletion — a wrong
     /// threshold or a mis-click must always be recoverable from the Finder trash).
     /// A RAW+JPEG pair goes together, along with its .xmp sidecar, and the photo
@@ -5274,12 +5387,15 @@ final class BatchStore: ObservableObject {
         // JPG 留着），它的星级、LR 调色就在这个文件里。主线程按完整的 items 算好再交给后台。
         let sidecars = SidecarSharing.trashSidecars(moving: rejects.map { ($0.id, $0.rawPath) },
                                                     all: items.map { ($0.id, $0.rawPath) })
-        let jobs = rejects.map {
-            (id: $0.id, rawPath: $0.rawPath, decodePath: $0.decodePath, previewPath: $0.previewPath,
-             xmp: sidecars.carry[$0.id]?.xmp, xmpAfter: sidecars.carry[$0.id]?.after ?? [])
+        // 老版本分析的、按坏掉的 JPG 判废的 RAW+JPG（自动判的）：RAW 从没看过，不移。亲手改判的照你的。
+        let unseenRaw = rejects.filter { $0.judgedFromBrokenPair && !isManual($0.id) }.map(\.id)
+        let allJobs = rejects.filter { !unseenRaw.contains($0.id) }.map {
+            (id: $0.id, rawPath: $0.rawPath, decodePath: $0.decodePath, brokenPath: $0.brokenPairPath,
+             previewPath: $0.previewPath, xmp: sidecars.carry[$0.id]?.xmp, xmpAfter: sidecars.carry[$0.id]?.after ?? [])
         }
         let keptSidecars = sidecars.kept
-        let total = jobs.count
+        let data = sessionDir
+        let mover = trashMover
         cancelFlag = AnalysisEngine.CancelFlag()
         let flag = cancelFlag
 
@@ -5290,17 +5406,32 @@ final class BatchStore: ObservableObject {
             // 每张为什么没移成（审查 D03），和「移走了一半」的：RAW 已经进了废纸篓、配对的 JPG / .xmp 抛错。
             var failureReasons: [String: String] = [:]
             var partial: [TrashPartial] = []
+            // 动手前逐张核对：同一个路径上换了别的照片（没重新分析）的，旧判决不能作用到新文件上。
+            let analyzed = SessionLocation.AnalyzedFiles(sessionDir: data)
+            let mismatched = allJobs.filter {
+                analyzed.isReplaced(id: $0.id, rawPath: $0.rawPath, decodePath: $0.decodePath, brokenPath: $0.brokenPath)
+            }.map(\.id)
+            let skip = Set(mismatched)
+            let jobs = allJobs.filter { !skip.contains($0.id) }
+            let total = jobs.count
             for (index, job) in jobs.enumerated() {
                 if flag.isSet { break }
                 var urls = [URL(fileURLWithPath: job.rawPath)]
                 if job.decodePath != job.rawPath {
                     urls.append(URL(fileURLWithPath: job.decodePath))
                 }
+                // 坏掉的那张 JPG 也是这一张照片的：按画面判废了就一起走。
+                if let broken = job.brokenPath, broken != job.rawPath {
+                    urls.append(URL(fileURLWithPath: broken))
+                }
                 // 共用这个 .xmp 的另几张都移成了才带走它（排在前面，已经处理过）。
                 if let xmp = job.xmp, job.xmpAfter.allSatisfy(trashedIDs.contains), fm.fileExists(atPath: xmp.path) {
                     urls.append(xmp)
                 }
-                switch Self.trashFiles(job.id, urls, move: { try fm.trashItem(at: $0, resultingItemURL: nil) }) {
+                let move: (URL) throws -> Void = { url in
+                    if let mover { try mover(url) } else { try fm.trashItem(at: url, resultingItemURL: nil) }
+                }
+                switch Self.trashFiles(job.id, urls, move: move) {
                 case .trashed:
                     trashedIDs.insert(job.id)
                     try? fm.removeItem(at: URL(fileURLWithPath: job.previewPath))
@@ -5330,6 +5461,7 @@ final class BatchStore: ObservableObject {
                 guard let self else { return }
                 self.progressFraction = nil
                 self.items.removeAll { trashed.contains($0.id) }
+                self.brokenPairNames.removeAll { trashed.contains($0) }
                 for id in trashed {
                     self.overrides.removeValue(forKey: id)
                     self.acceptedIDs.remove(id)
@@ -5347,23 +5479,41 @@ final class BatchStore: ObservableObject {
                 self.touchSessionIndex()
                 self.isRunning = false
                 self.postResultsChanged(previewsChanged: false)
+                let skippedNote = Self.skippedRejectsNote(mismatched: mismatched, unseenRaw: unseenRaw)
                 if flag.isSet {
                     self.progressText = "已取消: \(trashed.count) 张已移到废纸篓 (可恢复)，其余未动"
-                    if !failedIds.isEmpty { self.lastError = failureNote }
+                    let notes = [failedIds.isEmpty ? nil : failureNote, skippedNote].compactMap { $0 }
+                    if !notes.isEmpty { self.lastError = notes.joined(separator: "；") }
                 } else if failedIds.isEmpty {
                     // 一段一段拼：一长串 + 和三元在 CI 的 Xcode 16 上类型检查会慢。
                     let hollowed = trashed.intersection(inCollage).count
-                    var parts = ["已把 \(trashed.count) 张废片移到废纸篓 (可恢复)"]
+                    let none = trashed.isEmpty && skippedNote != nil
+                    var parts = [none ? "一张都没移" : "已把 \(trashed.count) 张废片移到废纸篓 (可恢复)"]
                     if keptForClient > 0 { parts.append("客户选中的 \(keptForClient) 张废片没动") }
                     if keptForCollage > 0 { parts.append("拼图 / 印样 / 方案里用到的 \(keptForCollage) 张没动") }
                     if hollowed > 0 { parts.append("其中 \(hollowed) 张用在拼图里，那些格子会空着（从废纸篓「放回原处」就回来）") }
                     if keptShared > 0 { parts.append("\(keptShared) 个 .xmp 同名的另一张照片还在用，留着没移") }
                     self.progressText = parts.joined(separator: "；")
+                    if let skippedNote { self.lastError = skippedNote }
                 } else {
-                    self.lastError = failureNote
+                    self.lastError = [failureNote, skippedNote].compactMap { $0 }.joined(separator: "；")
                 }
             }
         }
+    }
+
+    /// 移废片时故意没动的那几张，状态栏点名（没有 = nil）。
+    nonisolated static func skippedRejectsNote(mismatched: [String], unseenRaw: [String]) -> String? {
+        var notes: [String] = []
+        if !mismatched.isEmpty {
+            notes.append("\(mismatched.count) 张和分析时不是同一个文件 (同名照片换过了？)，没动: "
+                         + FailureNames.list(mismatched, unit: "张") + " —— 点「重新分析」后再移")
+        }
+        if !unseenRaw.isEmpty {
+            notes.append("\(unseenRaw.count) 张只是 JPG 坏了、RAW 还没看过，没动: "
+                         + FailureNames.list(unseenRaw, unit: "张") + " —— 点「重新分析」改从 RAW 看")
+        }
+        return notes.isEmpty ? nil : notes.joined(separator: "；")
     }
 
     /// 移到废纸篓时一张只移走了一部分文件（审查 D03）：哪些已经在废纸篓、哪些还在原处。
@@ -5422,6 +5572,7 @@ final class BatchStore: ObservableObject {
     /// Removes trashed ids from manifest/layer JSONs so reopening the app doesn't
     /// resurrect entries whose files are gone.
     private func purgeFromArtifacts(ids: Set<String>) {
+        rememberGone(ids)
         func filterFile(_ name: String, arrayKey: String) {
             let url = sessionDir.appendingPathComponent(name)
             guard let data = try? Data(contentsOf: url),
@@ -5439,6 +5590,35 @@ final class BatchStore: ObservableObject {
         filterFile("layer1_results.json", arrayKey: "results")
         filterFile("layer2_results.json", arrayKey: "results")
         filterFile("appeal_results.json", arrayKey: "results")
+    }
+
+    /// 从结果里抹掉之前记下它们分析时的样子（manifest 的 photos_gone）：确认表、交付对照、备注还按 id 记着它们，以后
+    /// 同名的新照片认走这个 id 时照样核对得出来。
+    private func rememberGone(_ ids: Set<String>) {
+        let url = sessionDir.appendingPathComponent("manifest.json")
+        guard !ids.isEmpty, let data = try? Data(contentsOf: url),
+              var json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let photos = JSONRows.objects(json["photos"]) else { return }
+        var sizes: [String: Int] = [:]
+        if let l1 = try? Data(contentsOf: sessionDir.appendingPathComponent("layer1_results.json")),
+           let l1Json = try? JSONSerialization.jsonObject(with: l1) as? [String: Any] {
+            for row in JSONRows.objects(l1Json["results"]) ?? [] {
+                if let id = row["id"] as? String, let size = row["src_size"] as? Int { sizes[id] = size }
+            }
+        }
+        var gone = (JSONRows.objects(json[ImageLoader.PreviousIDs.goneKey]) ?? [])
+            .filter { !ids.contains($0["id"] as? String ?? "") }
+        for photo in photos {
+            guard let id = photo["id"] as? String, ids.contains(id), let size = sizes[id],
+                  let time = photo["capture_time"] as? String, let raw = photo["raw_path"] as? String else { continue }
+            gone.append(["id": id, "raw_path": raw, "decode_path": (photo["decode_path"] as? String) ?? raw,
+                         "src_size": size, "capture_time": time])
+        }
+        guard !gone.isEmpty else { return }
+        json[ImageLoader.PreviousIDs.goneKey] = gone
+        if let out = try? JSONSerialization.data(withJSONObject: json, options: [.prettyPrinted, .sortedKeys]) {
+            try? out.write(to: url, options: .atomic)
+        }
     }
 
     // MARK: - JPG export (交付用: 精选/可用重编码, 尺寸/锐化/色彩/去 GPS/文件名模板)
@@ -5496,24 +5676,72 @@ final class BatchStore: ObservableObject {
             lastError = "没有可导出的照片"
             return
         }
+        let folder = Self.stampedFolder(in: base, stem: "Top\(top.count)")
+        exportJPEGs(to: folder, includeUsable: true, options: options, ids: top, ranked: true,
+                    label: base.lastPathComponent + "/" + folder.lastPathComponent)
+    }
+
+    /// `base` 下面一个还没人用的新文件夹：<stem>_2026-10-21_1530，重名加 -2、-3。只给名字，不建。
+    private static func stampedFolder(in base: URL, stem: String) -> URL {
         let stamp = DateFormatter()
         stamp.locale = Locale(identifier: "en_US_POSIX")
         stamp.dateFormat = "yyyy-MM-dd_HHmm"
-        let name = "Top\(top.count)_\(stamp.string(from: Date()))"
+        let name = "\(stem)_\(stamp.string(from: Date()))"
         var folder = base.appendingPathComponent(name)
         var n = 2
         while FileManager.default.fileExists(atPath: folder.path) {
             folder = base.appendingPathComponent("\(name)-\(n)")
             n += 1
         }
-        exportJPEGs(to: folder, includeUsable: true, options: options, ids: top, ranked: true,
-                    label: base.lastPathComponent + "/" + folder.lastPathComponent)
+        return folder
+    }
+
+    /// 这几张按这套设置导出来各叫什么（不带扩展名）。
+    private func jpegNames(_ chosen: [BatchItem], options: DeliveryOptions, ranked: Bool) -> [String] {
+        chosen.enumerated().map { index, item in
+            DeliveryNaming.render(options.nameTemplate, nameFields(item, index: index + 1, rank: ranked ? index + 1 : nil))
+        }
+    }
+
+    /// `folder` 里本场上次导出还在的文件名（小写）。交付对照里记着的算；默认的「导出JPG/」里账本对不出（只留最近 30 次、
+    /// 那一次没记上）而这次要用的名字已经占着的，也算上次导的。`names` 只在这后一种才算。
+    private func previousExports(in folder: URL, names: () -> [String]) -> Set<String> {
+        let recorded = DeliveryLedger.previousFiles(in: folder, records: deliveryRecords)
+        guard recorded.isEmpty, let base = defaultJPEGExportFolder?.standardizedFileURL.path else { return recorded }
+        let path = folder.standardizedFileURL.path
+        guard path == base || path.hasPrefix(base + "/"),
+              let listed = try? FileManager.default.contentsOfDirectory(atPath: folder.path) else { return [] }
+        let present = listed.map { $0.lowercased() }.filter { $0.hasSuffix(".jpg") }
+        guard !present.isEmpty else { return [] }
+        return Set(names().map { "\($0).jpg".lowercased() }).intersection(present)
+    }
+
+    /// 导出 JPG 面板上按「导出到 导出JPG/」之前说的那一句：里面有上次导出的照片时这次会放到哪。没有 = nil。
+    /// `sets` = 勾着的几套预设（空 = 按面板上这一套直接写进去）。
+    func jpegPreviousNote(options: DeliveryOptions, sets: [(name: String, options: DeliveryOptions)], includeUsable: Bool,
+                          ids: [String]? = nil, overwrite: Bool) -> String? {
+        guard let base = defaultJPEGExportFolder else { return nil }
+        let chosen = jpegExportItems(includeUsable: includeUsable, ids: ids)
+        guard !chosen.isEmpty else { return nil }
+        let targets = sets.isEmpty ? [(folder: base, options: options)]
+            : zip(sets, JPEGPresetStore.folderNames(sets.map(\.name))).map {
+                (folder: base.appendingPathComponent($0.1, isDirectory: true), options: $0.0.options)
+            }
+        let count = targets.reduce(0) { sum, target in
+            sum + previousExports(in: target.folder) { jpegNames(chosen, options: target.options, ranked: false) }.count
+        }
+        guard count > 0 else { return nil }
+        let name = ImageLoader.jpegExportSubfolder
+        return overwrite
+            ? "\(name)/ 里有上次导出的 \(count) 张：勾了覆盖，同名的换掉；这次没导的还留在里面"
+            : "\(name)/ 里有上次导出的 \(count) 张：这次放进它里面的新文件夹（\(chosen.count)张_日期_时间），旧的不动"
     }
 
     /// Decodes from `decodePath` (the JPEG half of a RAW+JPEG pair, else the RAW itself via ImageIO's
     /// vendor decoders) and re-encodes with the delivery options (size / sharpen / color / GPS / quality).
     /// 文件名按模板（默认 {原名} = 以前的 {id}.jpg）；批内重名、目标里已有的另存 -2、-3（旧文件不动），
     /// 只有 `overwrite` 开着才覆盖目标里的同名文件（重新导一遍换个质量）。
+    /// 目标里还有本场上次导出的照片时（没开覆盖），这次整个放进它里面的新文件夹（张数_日期_时间），旧的一个不动。
     /// `ids` 给定时只导这些、按给的顺序（精华 Top N 走这里，`ranked` = {名次} 按这个顺序），否则按判决选。
     /// 同一条通道：isRunning 守卫、并发上限、进度文字全部复用。
     func exportJPEGs(to folder: URL, includeUsable: Bool, options: DeliveryOptions, overwrite: Bool = false,
@@ -5590,12 +5818,38 @@ final class BatchStore: ObservableObject {
             lastError = why
             return
         }
+        // 目标里还有本场上次导出的照片：接着往里写，同名的另存 -2、整份翻倍，上次淘汰掉的也还混在里面。照精华 Top N 的
+        // 做法在里面另建一个文件夹（几套一起导的子文件夹跟着放进去），旧的一个不动。精华本来每次就是新文件夹。
+        // 勾了覆盖 = 用户要原地换同名的，照旧写进去；这次没导的那些还在，完成时说一声。
+        var target = folder
+        var sets = sets
+        var previousNote = ""
+        if !ranked {
+            var found = 0
+            var leftOver = 0
+            for set in sets {
+                let names = jpegNames(chosen, options: set.options, ranked: false)
+                let old = previousExports(in: set.folder) { names }
+                found += old.count
+                leftOver += old.subtracting(names.map { "\($0).jpg".lowercased() }).count
+            }
+            if found > 0, !overwrite {
+                let into = Self.stampedFolder(in: folder, stem: "\(chosen.count)张")
+                sets = sets.map { set in
+                    JPEGExportSet(name: set.name, options: set.options,
+                                  folder: set.name == nil ? into
+                                      : into.appendingPathComponent(set.folder.lastPathComponent, isDirectory: true))
+                }
+                target = into
+                previousNote = "（\(folder.lastPathComponent)/ 里有上次导出的照片，这次另放一个新文件夹，旧的没动）"
+            } else if leftOver > 0 {
+                previousNote = "（上次导出的还有 \(leftOver) 张这次没导，仍在 \(folder.lastPathComponent)/ 里）"
+            }
+        }
         // 目标路径在开工前一次排好（并发的 worker 各自算会撞名）；几套各排各的（各自的文件名模板、各自的子文件夹）。
         var plans: [PlannedJPEGSet] = []
         for set in sets {
-            let names = chosen.enumerated().map { index, item in
-                DeliveryNaming.render(set.options.nameTemplate, nameFields(item, index: index + 1, rank: ranked ? index + 1 : nil))
-            }
+            let names = jpegNames(chosen, options: set.options, ranked: ranked)
             let plan = DeliveryNaming.plan(names, in: set.folder, overwrite: overwrite)
             let jobs = zip(chosen, plan.dests).map { JPEGJob(id: $0.0.id, source: URL(fileURLWithPath: $0.0.decodePath), dest: $0.1) }
             // 再兜一道：要覆盖的目标里有哪个就是原片（软链接过去的文件夹之类），整个不导。不覆盖时目标都是新名字。
@@ -5606,7 +5860,10 @@ final class BatchStore: ObservableObject {
             plans.append(PlannedJPEGSet(set: set, jobs: jobs, renamed: plan.renamed))
         }
         let multi = sets.count > 1 || sets.first?.name != nil
-        let folderLabel = label ?? folder.lastPathComponent
+        let folderLabel = label ?? (target == folder ? folder.lastPathComponent
+                                    : folder.lastPathComponent + "/" + target.lastPathComponent)
+        let destination = target
+        let note = previousNote
         let isHighlights = ranked
         // 交付对照（DeliveryLedger.swift）：收尾时把写出去的文件名 → 哪一张、原片在哪记进这一场的 exports.json。
         let originals = Dictionary(chosen.map { ($0.id, $0.rawPath) }, uniquingKeysWith: { first, _ in first })
@@ -5658,8 +5915,8 @@ final class BatchStore: ObservableObject {
                 self.progressFraction = nil
                 self.isRunning = false
                 if multi {
-                    self.finishJPEGSets(results, parent: folder, setCount: plans.count, cancelled: flag.isSet,
-                                        createError: createError, ledger: ledger)
+                    self.finishJPEGSets(results, parent: destination, label: folderLabel, note: note, setCount: plans.count,
+                                        cancelled: flag.isSet, createError: createError, ledger: ledger)
                     return
                 }
                 guard let only = results.first else {
@@ -5670,7 +5927,7 @@ final class BatchStore: ObservableObject {
                 let failedIds = only.failedIds
                 let overIds = only.overIds
                 let writtenFiles = only.written
-                self.lastJPEGExport = JPEGExportReport(folder: folder, written: writtenFiles, overLimit: overIds,
+                self.lastJPEGExport = JPEGExportReport(folder: destination, written: writtenFiles, overLimit: overIds,
                                                        failed: failedIds, concurrency: only.concurrency)
                 let count = writtenFiles.count
                 let renamed = only.planned.renamed
@@ -5680,20 +5937,22 @@ final class BatchStore: ObservableObject {
                 let failedNote = "JPG 导出: \(count) 成功, \(failedIds.count) 失败 (\(FailureNames.list(failedIds, unit: "张")))"
                     + Diagnostics.reasonSummary(only.reasons)
                 if flag.isSet {
-                    self.progressText = "导出已取消: 已写出 \(count) 张 → \(folderLabel)"
+                    self.progressText = "导出已取消: 已写出 \(count) 张 → \(folderLabel)" + note
                     if !failedIds.isEmpty { self.lastError = failedNote }
                 } else if failedIds.isEmpty {
                     let title = isHighlights ? "精华导出完成" : "JPG 导出完成"
-                    self.progressText = "\(title): \(count) 张 → \(folderLabel)" + kept
+                    self.progressText = "\(title): \(count) 张 → \(folderLabel)" + kept + note
                     if !overIds.isEmpty { self.lastError = DeliveryEncoder.overLimitNote(overIds, maxMB: only.planned.set.options.maxMB) }
                     // 做完在访达里选中导出的文件夹（精华是这次新建的 Top20_日期_时间，名字事先不知道），下一步就是拖去发；
                     // 和高 ISO、水印、拼图导出一样只在全部成功时弹（UX-04）。确认表、复制原片的位置是刚在面板里自己挑的，不弹。
-                    self.lastJPEGRevealed = folder
-                    AppRuntime.revealInFinder([folder])
+                    self.lastJPEGRevealed = destination
+                    AppRuntime.revealInFinder([destination])
                 } else {
                     self.lastError = failedNote
+                    // 有失败的照样要说清写出去的在哪（另放了新文件夹时尤其）。
+                    if !note.isEmpty { self.progressText = "JPG 导出结束: \(count) 张 → \(folderLabel)" + note }
                 }
-                self.recordDelivery(isHighlights ? .highlights : .jpeg, folder: folder, files: only.delivered, into: ledger,
+                self.recordDelivery(isHighlights ? .highlights : .jpeg, folder: destination, files: only.delivered, into: ledger,
                                     failed: only.failures)
             }
         }
@@ -5757,8 +6016,8 @@ final class BatchStore: ObservableObject {
 
     /// 几套一起导的收尾（GP-09）：状态栏一句说几套、每套几张；失败按套列；全部成功才在访达里选中外面那层文件夹；
     /// 交付对照每套记一次。`lastJPEGExport` 是合起来的（文件夹 = 外面那层），`lastJPEGSets` 是每套的（无头 --sets 打印）。
-    private func finishJPEGSets(_ results: [JPEGSetOutcome], parent: URL, setCount: Int, cancelled: Bool,
-                                createError: String?, ledger: URL) {
+    private func finishJPEGSets(_ results: [JPEGSetOutcome], parent: URL, label: String, note: String, setCount: Int,
+                                cancelled: Bool, createError: String?, ledger: URL) {
         let reports = results.map {
             JPEGExportReport(folder: $0.planned.set.folder, written: $0.written, overLimit: $0.overIds, failed: $0.failedIds,
                              concurrency: $0.concurrency)
@@ -5777,12 +6036,12 @@ final class BatchStore: ObservableObject {
         let failedNote = "JPG 导出 \(setCount) 套: \(count) 张成功, \(failedCount) 张失败 — " + perSet.joined(separator: "；")
             + Diagnostics.reasonSummary(results.flatMap(\.reasons))
         if cancelled {
-            progressText = "导出已取消: 已写出 \(count) 张 → \(parent.lastPathComponent)（\(results.count)/\(setCount) 套）"
+            progressText = "导出已取消: 已写出 \(count) 张 → \(label)（\(results.count)/\(setCount) 套）" + note
             if failedCount > 0 { lastError = failedNote }
         } else if failedCount == 0 && createError == nil {
             let each = Set(reports.map(\.written.count)).count == 1 ? "\(setCount) 套 × \(reports.first?.written.count ?? 0) 张"
                 : "\(setCount) 套共 \(count) 张"
-            progressText = "JPG 导出完成: \(each) → \(parent.lastPathComponent)/ 下的 \(names)" + kept
+            progressText = "JPG 导出完成: \(each) → \(label)/ 下的 \(names)" + kept + note
             let over = results.filter { !$0.overIds.isEmpty }
             if let first = over.first {
                 lastError = DeliveryEncoder.overLimitNote(over.flatMap(\.overIds), maxMB: first.planned.set.options.maxMB)
@@ -5791,7 +6050,7 @@ final class BatchStore: ObservableObject {
             lastJPEGRevealed = parent
             AppRuntime.revealInFinder([parent])
         } else {
-            progressText = "JPG 导出结束: \(results.count)/\(setCount) 套 · \(count) 张 → \(parent.lastPathComponent)/"
+            progressText = "JPG 导出结束: \(results.count)/\(setCount) 套 · \(count) 张 → \(label)/" + note
             lastError = failedCount > 0 ? failedNote : nil
         }
         if let createError { lastError = (lastError.map { $0 + "；" } ?? "") + createError }
@@ -5828,8 +6087,10 @@ final class BatchStore: ObservableObject {
         // 拍摄时间、机身、镜头、版权、方向都留着。
         if options.stripGPS { props.removeValue(forKey: kCGImagePropertyGPSDictionary) }
         let keepColor = options.effectiveColor == .keep
-        // 相机直出的 Adobe RGB（没嵌 ICC）转 sRGB 前先认回 Adobe RGB；保留原色彩空间时原样不动（和以前一样）。
-        let assumed = keepColor ? nil : SharpRenderer.cameraAdobeRGB(src, url: source, props: props)
+        // 相机直出的 Adobe RGB（没嵌 ICC）先认回 Adobe RGB（CameraColor）：转 sRGB 时才真转换，保留色彩空间时
+        // 嵌上 Adobe RGB 的 ICC —— 以前这条把它标成 sRGB 写出去，出来发灰。ImageIO 认错的色彩描述不能带过去。
+        let assumed = CameraColor.assumed(url: source, source: src, props: props)
+        if assumed != nil { props.removeValue(forKey: kCGImagePropertyProfileName) }
 
         let image: CGImage?
         var rendered = false
@@ -5839,14 +6100,14 @@ final class BatchStore: ObservableObject {
             let downscaled = full.map { maxPixel < max($0.width, $0.height) } ?? false
             // 缩小了才锐化（原图本来就比框小的不放大、不锐化）。
             let sharpened = downscaled && options.sharpen != .off
-                ? SharpRenderer.deliveryDownscale(src, longEdge: maxPixel, sharpen: options.sharpen, keepColor: keepColor,
-                                                  assumeSpace: assumed)?.image
+                ? SharpRenderer.deliveryDownscale(src, url: source, longEdge: maxPixel, sharpen: options.sharpen,
+                                                  keepColor: keepColor)?.image
                 : nil
             rendered = sharpened != nil
             // Resized path: thumbnail WITH transform bakes the rotation into the
             // pixels, so the orientation tag must be stripped — keeping it would
             // double-rotate in every viewer. 和 ImageIO 带变换逐字节一样（整幅 / 正好一半等才走 vImage，PP-02）。
-            image = sharpened ?? UprightDecode.thumbnail(src, maxPixel: maxPixel)
+            image = sharpened ?? UprightDecode.thumbnail(src, url: source, maxPixel: maxPixel)
             props.removeValue(forKey: kCGImagePropertyOrientation)
             if var tiff = props[kCGImagePropertyTIFFDictionary] as? [CFString: Any] {
                 tiff.removeValue(forKey: kCGImagePropertyTIFFOrientation)
@@ -6096,6 +6357,9 @@ final class BatchStore: ObservableObject {
                           stars: stars, label: label, lastLabel: lastLabel,
                           lightroomBlind: SidecarSharing.lightroomBlindFormat(rawPath: item.rawPath))
         }
+        let files = Dictionary(chosen.map { ($0.id, (raw: $0.rawPath, decode: $0.decodePath, broken: $0.brokenPairPath)) },
+                               uniquingKeysWith: { first, _ in first })
+        let data = sessionDir
         let total = jobs.count
         // 写完记下「每张这次写进去的是什么」，之后判决 / 星级 / 客户选中再变就提醒重写（状态栏）。
         let marks = Dictionary(chosen.map { ($0.id, Self.xmpMark($0, clientPick: clientPicks.contains($0.id))) },
@@ -6120,11 +6384,19 @@ final class BatchStore: ObservableObject {
             var preserved: [String] = []
             var failed: [String] = []
             var failureReasons: [String] = []
+            var mismatched: [String] = []
+            let analyzed = SessionLocation.AnalyzedFiles(sessionDir: data)
             for (index, job) in jobs.enumerated() {
                 if flag.isSet { break }
+                // 写之前核对：同一个路径上换了别的照片（没重新分析）的，旧照片的星级不能写到新照片旁边。
+                let replaced = files[job.id].map {
+                    analyzed.isReplaced(id: job.id, rawPath: $0.raw, decodePath: $0.decode, brokenPath: $0.broken)
+                } ?? false
                 // 合并、原样保留、写失败、没变都走到下面同一个进度更新（以前合并和保留两路 continue 跳过了它）。
-                let outcome = Self.writeSidecar(job)
+                let outcome: XMPWriteOutcome = replaced ? .replaced : Self.writeSidecar(job)
                 switch outcome {
+                case .replaced:
+                    mismatched.append(job.id)
                 case .written:
                     written += 1
                     writtenIDs.append(job.id)
@@ -6162,6 +6434,7 @@ final class BatchStore: ObservableObject {
             let writtenIds = writtenIDs
             let preservedIds = preserved
             let failedIds = failed
+            let mismatchedIds = mismatched
             let reasonText = Diagnostics.reasonSummary(failureReasons, unit: "个")
             await MainActor.run { [weak self] in
                 guard let self else { return }
@@ -6208,7 +6481,12 @@ final class BatchStore: ObservableObject {
                     sharedNote = "同名冲突 \(sharedPhotoCount) 张没写 XMP (\(shown))：同一个文件夹里同名不同格式的照片共用一个 .xmp，" +
                         "写哪张的星级色标都会盖掉另一张 —— 这几张请在 LR/C1 里自己标，或者把其中一张挪到别的文件夹再重新分析"
                 }
-                let warning = [keptNote, sharedNote].compactMap { $0 }.joined(separator: "；")
+                var replacedNote: String?
+                if !mismatchedIds.isEmpty {
+                    replacedNote = "\(mismatchedIds.count) 张和分析时不是同一个文件 (同名照片换过了？)，没写 XMP: " +
+                        FailureNames.list(mismatchedIds, unit: "张") + " —— 点「重新分析」后再写"
+                }
+                let warning = [replacedNote, keptNote, sharedNote].compactMap { $0 }.joined(separator: "；")
                 var notes: [String] = []
                 if unchangedCount > 0 && scope == .changed {
                     notes.append("其中 \(unchangedCount) 个盘上本来就是这样，没重写")
@@ -6258,6 +6536,8 @@ final class BatchStore: ObservableObject {
         case written
         /// 别的软件的 sidecar，只合并了星级 / 色标。
         case merged
+        /// 这张的文件和分析时不是同一个（同名照片换过了），没写。
+        case replaced
         /// 盘上已经是要写的这一份（自己的模板字节一样，或者合并出来和原来一样）：没写，文件时间不变。
         case unchanged
         /// 别的软件的 sidecar，读不全、合并不了：没碰。
@@ -6269,7 +6549,7 @@ final class BatchStore: ObservableObject {
         var landed: Bool {
             switch self {
             case .written, .merged, .unchanged: return true
-            case .preserved, .failed: return false
+            case .preserved, .failed, .replaced: return false
             }
         }
     }

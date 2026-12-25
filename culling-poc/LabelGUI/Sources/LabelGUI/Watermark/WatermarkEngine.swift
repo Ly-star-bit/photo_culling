@@ -389,9 +389,9 @@ enum WatermarkEngine {
         return orientation >= 5 ? (h, w) : (w, h)
     }
 
-    static func decodeUpright(_ source: CGImageSource, maxPixel: Int) -> DecodedBase? {
+    static func decodeUpright(_ source: CGImageSource, url: URL, maxPixel: Int) -> DecodedBase? {
         // 竖拍整幅（水印原尺寸、deliveryDownscale 的整幅那档）走 vImage 转正，和 ImageIO 带变换逐字节一样、CPU 少一半（PP-02）。
-        guard let thumb = UprightDecode.thumbnail(source, maxPixel: max(1, maxPixel)) else { return nil }
+        guard let thumb = UprightDecode.thumbnail(source, url: url, maxPixel: max(1, maxPixel)) else { return nil }
         // kCGImagePropertyPixelWidth 是编码宽度（方向变换之前）；缩略图已经转正。
         // 竖拍（存 6000×4000 + 方向 6）若不交换，scale 会是 1067/6000 而不是
         // 1067/4000，预览的边距和字号全小三分之一。
@@ -1026,8 +1026,9 @@ enum WatermarkEngine {
         // 缩小了就先给照片本身补一刀输出锐化，再往上合成签名 / 文字 —— 水印不能跟着被锐化出白边。
         // 不锐化 = 以前那条 ImageIO 缩略图，一个字节不变。
         let sharpened = downscaled && options.sharpen != .off
-            ? SharpRenderer.deliveryDownscale(src, longEdge: maxPixel, sharpen: options.sharpen, keepColor: false) : nil
-        guard let base = sharpened ?? decodeUpright(src, maxPixel: maxPixel) else { throw ExportError.decodeFailed }
+            ? SharpRenderer.deliveryDownscale(src, url: source, longEdge: maxPixel, sharpen: options.sharpen, keepColor: false)
+            : nil
+        guard let base = sharpened ?? decodeUpright(src, url: source, maxPixel: maxPixel) else { throw ExportError.decodeFailed }
         let scale = CGFloat(base.image.width) / CGFloat(base.fullWidth)
 
         let tags = ExifTags(source: src)

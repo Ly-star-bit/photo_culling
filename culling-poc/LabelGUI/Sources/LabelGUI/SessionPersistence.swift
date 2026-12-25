@@ -187,3 +187,50 @@ struct SessionsIndexFile {
         return out
     }
 }
+
+/// 「最近场次」只留 15 场，场次结果却一直留着。掉出菜单以后照片文件夹改了名、挪了位置：按路径算的 key 对不上、菜单里又
+/// 没有它的书签，打开是一个空场次，数据还在 sessions/<key> 却找不回来。这里另存一份不截断的书签索引
+/// （dataDir/session_bookmarks.json，格式同 sessions.json），打开一个还没有结果的文件夹时找它（movedSessionEntry）。
+enum SessionBookmarks {
+    static let fileName = "session_bookmarks.json"
+
+    static func load(dataDir: URL) -> [BatchStore.SessionEntry] {
+        guard let data = try? Data(contentsOf: dataDir.appendingPathComponent(fileName)) else { return [] }
+        return SessionsIndexFile.decode(data)?.entries ?? []
+    }
+
+    /// 按 key 合进去（新的盖旧的；新的没带书签就留着旧书签）。
+    static func record(_ entries: [BatchStore.SessionEntry], dataDir: URL) {
+        update(dataDir: dataDir) { byKey in
+            for var entry in entries {
+                if entry.bookmark == nil { entry.bookmark = byKey[entry.key]?.bookmark }
+                byKey[entry.key] = entry
+            }
+        }
+    }
+
+    /// 这几场的结果整份删掉了（「全部清除」）。
+    static func remove(_ keys: [String], dataDir: URL) {
+        update(dataDir: dataDir) { byKey in
+            for key in keys { byKey[key] = nil }
+        }
+    }
+
+    /// 读出来、改、写回去。读不出来的不写；整份解不开的挪开重建（这份丢了只是少了找回的线索，不打扰用户）。
+    private static func update(dataDir: URL, _ change: (inout [String: BatchStore.SessionEntry]) -> Void) {
+        let url = dataDir.appendingPathComponent(fileName)
+        var index = SessionsIndexFile()
+        if FileManager.default.fileExists(atPath: url.path) {
+            guard let data = try? Data(contentsOf: url) else { return }
+            if let decoded = SessionsIndexFile.decode(data) {
+                index = decoded
+            } else if SessionFiles.moveAside(url) == nil {
+                return
+            }
+        }
+        var byKey = Dictionary(index.entries.map { ($0.key, $0) }, uniquingKeysWith: { first, _ in first })
+        change(&byKey)
+        index.entries = byKey.values.sorted { ($0.lastAnalyzed, $0.key) > ($1.lastAnalyzed, $1.key) }
+        if let data = try? index.encoded() { SessionFiles.writeLogged(data, to: url) }
+    }
+}

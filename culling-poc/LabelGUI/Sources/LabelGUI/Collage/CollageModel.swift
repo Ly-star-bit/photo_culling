@@ -1634,6 +1634,9 @@ struct CollageProject: Codable, Hashable {
     /// 相册封面（封底 | 书脊 | 封面一整张，CollageBookCover）；nil = 不做封面。旧工程没有这个键 = nil，存盘时 nil 不写这个键
     /// （旧工程存出来逐字节不变）。不进 pages：usedPhotoIDs、跨页条、跨页 PDF 都不算它。
     var bookCover: CollageBookCover?
+    /// 相册切成单张（单张拼图、出一期、按卷出印样）时记下的册子画布（印厂规格在里面），切回相册接着用；
+    /// nil = 没切过（旧工程也是，存盘不写这个键）。
+    var albumCanvas: CollageCanvas?
 
     init() {}
 
@@ -1677,6 +1680,8 @@ struct CollageProject: Codable, Hashable {
         a.photos = []
         a.variants = []
         a.watermark?.skipPhotoIDs = []
+        a.albumCanvas = nil
+        b.albumCanvas = nil
         b.photos = []
         b.variants = []
         b.watermark?.skipPhotoIDs = []
@@ -2225,6 +2230,7 @@ extension CollageProject {
         variants = c.soft(.variants, [Failable<CollageVariant>]()).compactMap(\.value)
         // 旧工程没有这个键 = 不做封面；坏了也只丢封面（照常读回）。
         bookCover = c.softOptional(.bookCover)
+        albumCanvas = c.softOptional(.albumCanvas)
     }
 }
 

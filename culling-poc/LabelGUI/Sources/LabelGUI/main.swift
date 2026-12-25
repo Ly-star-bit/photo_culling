@@ -138,6 +138,20 @@ if let flagIndex = CommandLine.arguments.firstIndex(of: "--analyze"),
         if !summary.corrupt.isEmpty {
             print("Corrupt (\(summary.corrupt.count)): \(summary.corrupt.joined(separator: ", "))")
         }
+        // 下面三样都是没有就不打。RAW 配的 JPG / HEIF 坏了、按 RAW 判的：
+        if !summary.brokenPair.isEmpty {
+            print("Broken JPG, RAW used (\(summary.brokenPair.count)): \(summary.brokenPair.joined(separator: ", "))")
+        }
+        // 没读进来的子文件夹（读不了的、链接进来的）：
+        if !summary.skippedFolders.isEmpty {
+            let list = summary.skippedFolders.map { "\($0.path) [\($0.reason.rawValue)]" }.joined(separator: ", ")
+            print("Skipped folders (\(summary.skippedFolders.count)): \(list)")
+        }
+        // 同一个路径换了别的照片、旧记录没沿用的：
+        if !summary.replaced.isEmpty {
+            print("Replaced (\(summary.replaced.count)): \(summary.replaced.joined(separator: ", "))")
+            if let backup = summary.replacedBackup { print("Old records saved: \(backup.path)") }
+        }
         // 改了名、按文件大小 + 修改时间认回原来 id 的（EC-02）：没有就不打。
         if !summary.refound.isEmpty {
             print("Refound by fingerprint (\(summary.refound.count)): \(summary.refound.joined(separator: ", "))")
@@ -270,6 +284,10 @@ if let flagIndex = CommandLine.arguments.firstIndex(of: "--verdicts"),
         if store.unparsedCount > 0 {
             print("没进网格 \(store.unparsedCount) 张: \(store.unparsedNames.joined(separator: ", "))")
         }
+        if !store.brokenPairNames.isEmpty {
+            print("JPG 坏了（RAW 可用）\(store.brokenPairNames.count) 张: \(store.brokenPairNames.joined(separator: ", "))")
+        }
+        if let note = ImageLoader.SkippedFolder.note(store.skippedFolders) { print(note) }
         let stats = store.burstGroupStats
         let takes = store.takeStats
         print("近似重复 \(stats.groups) 组 / \(stats.photos) 张 (phash 层，自动规则作用范围)")
@@ -669,7 +687,10 @@ struct LabelGUIApp: App {
                 .themedWindow()
                 // 升级后第一次打开弹「这一版新增」（只有这条开界面的路查：--app-ui、--live-host 用的是同一个 ContentView，
                 // 但不经过这里；WhatsNew.checkOnLaunch 自己也看无头、看版本号是不是 dev）。
-                .onAppear { WhatsNew.checkOnLaunch(model) }
+                .onAppear {
+                    WhatsNew.checkOnLaunch(model)
+                    UpdateCenter.shared.checkOnLaunch()
+                }
         }
         .defaultSize(width: 1280, height: 850)
         // 没有「新建窗口」（⌘N）：五个 store 只有一份（AppModel），第二个窗口和第一个共用同一套 store、同一个 tab，

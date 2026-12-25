@@ -15,6 +15,8 @@ struct CollageView: View {
     @State private var dedupeAlbum = true
     /// 「自动编排」会替换已经排好的跨页时先问的那句话（F6，store.arrangeConfirmation）；nil = 没在问。
     @State private var arrangeAsk: String?
+    /// 切回单张要换掉整本、方案又满了时先问的那句话（store.albumReplaceConfirmation）；nil = 没在问。
+    @State private var modeAsk: String?
     /// 快捷键一览（状态栏键盘按钮、? 键）。
     @State private var showShortcuts = false
 
@@ -47,6 +49,12 @@ struct CollageView: View {
             Button("取消", role: .cancel) { store.exportConfirm = nil }
         } message: {
             Text(store.exportConfirm ?? "")
+        }
+        .alert("切回单张？整本相册存不下了", isPresented: Binding(get: { modeAsk != nil }, set: { if !$0 { modeAsk = nil } })) {
+            Button("切回单张", role: .destructive) { store.setMode(.single) }
+            Button("取消", role: .cancel) {}
+        } message: {
+            Text(modeAsk ?? "")
         }
     }
 
@@ -160,7 +168,10 @@ struct CollageView: View {
 
     private func topBarRow(compact: Bool) -> some View {
         HStack(spacing: compact ? 8 : 10) {
-            Picker("", selection: Binding(get: { store.project.mode }, set: { store.setMode($0) })) {
+            Picker("", selection: Binding(get: { store.project.mode }, set: { mode in
+                // 方案满了存不下整本相册时先问一句。
+                if mode == .single, let ask = store.albumReplaceConfirmation { modeAsk = ask } else { store.setMode(mode) }
+            })) {
                 Text("单张拼图").tag(CollageMode.single)
                 Text("相册").tag(CollageMode.album)
             }

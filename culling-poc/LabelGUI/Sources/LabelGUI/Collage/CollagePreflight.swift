@@ -30,6 +30,8 @@ struct CollagePreflightIssue: Hashable, Identifiable {
         case foldCross
         /// 字出了安全区、或压进了中缝带（胶装压进中缝带 = 拦：书脊会吃掉）。
         case textSafe
+        /// 正文缩到最小 75% 还排不完，后面的字印不出来（拦）。
+        case textOverflow
         /// 贴着成品边的照片没铺进出血（裁切差一点边上露底色）。
         case bleed
         /// 首尾单页：第 1 个跨页的左页、最后一个跨页的右页贴在封板上，上面有东西。
@@ -53,6 +55,7 @@ struct CollagePreflightIssue: Hashable, Identifiable {
             case .foldFace: return "脸压中缝"
             case .foldCross: return "照片跨中缝"
             case .textSafe: return "字出安全区"
+            case .textOverflow: return "文字放不下"
             case .bleed: return "没铺出血"
             case .singleEnd: return "首尾单页"
             case .fillerBody: return "占位正文"
@@ -181,7 +184,8 @@ enum CollagePreflight {
     }
 
     /// 整本过一遍。texts = 字出安全区、占位正文这两样要不要查（要按页低清渲一遍拿字块的位置，几十个跨页约一两秒：
-    /// 导出按钮只要「拦」的，传 false；「导出 ▾」的清单在后台传 true）。结果按「拦」在前、再按页排。
+    /// 导出按钮只要「拦」的，传 false；「导出 ▾」的清单在后台传 true）。正文放不下两种都查（传 false 时只排带正文的
+    /// 那几页）。结果按「拦」在前、再按页排。
     /// readable：这张照片的原图读不读得了（默认查盘：CollagePreflight.originalReadable；自检给假的）。
     static func run(project: CollageProject, hints: [String: CollageCrop.Hints], texts: Bool,
                     readable: (CollagePhotoRef) -> Bool = CollagePreflight.originalReadable) -> [CollagePreflightIssue] {
@@ -344,7 +348,13 @@ enum CollagePreflight {
             }
         }
 
-        if texts { out += textIssues(project: project, hints: hints, hidden: hidden, at: at) }
+        if texts {
+            out += textIssues(project: project, hints: hints, pages: Array(project.pages.indices), hidden: hidden, at: at)
+        } else {
+            let withBody = project.pages.indices.filter { hasBodyText(project.pages[$0]) }
+            out += textIssues(project: project, hints: hints, pages: withBody, hidden: hidden, at: at)
+                .filter { $0.kind == .textOverflow }
+        }
         // 相册封面：和「文档 › 封面」标橙的是同几句（CollageBookCover.preflightIssues）。
         if album { out += CollageBookCover.preflightIssues(project: project, hints: hints, readable: readable) }
 
@@ -360,9 +370,37 @@ enum CollagePreflight {
         }.map(\.element)
     }
 
-    /// 字：每页低清渲一遍（照片一张都不解码：region 放在画面外，照片格不出图、字照常排），按渲染记下的字块位置
-    /// （成品坐标，和导出排的是同一组数）查安全区、中缝带、首尾单页那半边、占位正文。
-    private static func textIssues(project: CollageProject, hints: [String: CollageCrop.Hints],
+    /// 这一页上有没有带字的正文（文字格、照片上压的字、文字图层）。
+    static func hasBodyText(_ page: CollagePage) -> Bool {
+        func has(_ text: CollageText?) -> Bool { !(text?.body?.text.isEmpty ?? true) }
+        let cells = page.freeform ? [] : page.root.leafPaths().compactMap { page.root.node(at: $0)?.cell }
+        return cells.contains { ($0.kind == .text && has($0.text)) || $0.overlays.contains { has($0.text) } }
+            || page.items.contains { $0.kind == .text && has($0.text) }
+    }
+
+    /// 这一页的字块记账：低清渲一遍（照片一张都不解码：region 放在画面外，照片格不出图、字照常排）。位置、字号、
+    /// 放不放得下都是按成品尺寸算的，和导出排的是同一组数。
+    static func textRecords(page: CollagePage, project: CollageProject,
+                            hints: [String: CollageCrop.Hints]) -> [CollageRender.TextRecord] {
+        let canvas = project.canvas
+        var opts = CollageRender.Options(scale: min(1, 480 / Double(max(1, max(canvas.width, canvas.height)))))
+        opts.includeBleed = false
+        opts.export = true
+        opts.region = CGRect(x: -1_000_000, y: -1_000_000, width: 1, height: 1)
+        let report = CollageRender.RenderReport()
+        opts.report = report
+        _ = CollageRender.render(page: page, project: project, hints: hints, options: opts)
+        return report.texts
+    }
+
+    /// 「文字放不下」那一句：引标题的头几个字，好认是哪一块。
+    static func overflowText(_ record: CollageRender.TextRecord) -> String {
+        let quote = record.lines.first.map { "「\($0.prefix(12))」的" } ?? ""
+        return "\(quote)正文放不下：缩到最小还是排不完，后面的字印不出来 —— 在「格式 › 正文」里删几句、减小字号或加一栏，或者把那一块拉大"
+    }
+
+    /// 字：按渲染记下的字块位置（成品坐标）查放不放得下、安全区、中缝带、首尾单页那半边、占位正文。
+    private static func textIssues(project: CollageProject, hints: [String: CollageCrop.Hints], pages: [Int],
                                    hidden: [(page: Int, rect: CGRect, side: String)],
                                    at: (Int) -> String) -> [CollagePreflightIssue] {
         let canvas = project.canvas
@@ -370,17 +408,17 @@ enum CollagePreflight {
         let safe = canvas.safe > 0 ? trim.insetBy(dx: CGFloat(canvas.safe), dy: CGFloat(canvas.safe)) : nil
         let band = canvas.seams == .fold ? CollageLayout.seamLines(canvas).first : nil
         let glued = canvas.binding == .glued
-        let scale = min(1, 480 / Double(max(1, max(canvas.width, canvas.height))))
         var out: [CollagePreflightIssue] = []
-        for (i, page) in project.pages.enumerated() {
-            var opts = CollageRender.Options(scale: scale)
-            opts.includeBleed = false
-            opts.export = true
-            opts.region = CGRect(x: -1_000_000, y: -1_000_000, width: 1, height: 1)
-            let report = CollageRender.RenderReport()
-            opts.report = report
-            _ = CollageRender.render(page: page, project: project, hints: hints, options: opts)
-            for t in report.texts where !t.rect.isEmpty {
+        for i in pages {
+            let page = project.pages[i]
+            let records = textRecords(page: page, project: project, hints: hints)
+            for t in records where t.truncated {
+                let (path, item) = owner(t.owner, page: page)
+                let lead = at(i).isEmpty ? "" : at(i) + " "
+                out.append(CollagePreflightIssue(kind: .textOverflow, severity: .block, page: i, path: path, item: item,
+                                                 message: lead + overflowText(t)))
+            }
+            for t in records where !t.rect.isEmpty {
                 let (path, item) = owner(t.owner, page: page)
                 let first = t.lines.first.map { String($0.prefix(12)) } ?? ""
                 let quote = first.isEmpty ? "" : "「\(first)」"
@@ -414,7 +452,7 @@ enum CollagePreflight {
     }
 
     /// 渲染记账的 owner（"01" / "r" / "item3"）→ 格子路径或图层 id。
-    private static func owner(_ owner: String, page: CollagePage) -> ([Int]?, UUID?) {
+    static func owner(_ owner: String, page: CollagePage) -> ([Int]?, UUID?) {
         if owner.hasPrefix("item"), let n = Int(owner.dropFirst(4)), page.items.indices.contains(n) {
             return (nil, page.items[n].id)
         }

@@ -34,7 +34,114 @@ enum ExportFolderSelfTest {
         watermark(dir, shoot: shoot, outside: outside, check: check)
         watermarkFromSkipped(dir, check: check)
         collage(dir, shoot: shoot, outside: outside, check: check)
+        perShoot(dir.appendingPathComponent("按场次"), check: check)
         try? fm.removeItem(at: dir)
+    }
+
+    // MARK: - 导出目录按场次记（优化分析第二轮 15）
+
+    private static func perShoot(_ dir: URL, check: Check) {
+        let fm = FileManager.default
+        func folder(_ name: String) -> URL {
+            let url = dir.appendingPathComponent(name)
+            try? fm.createDirectory(at: url, withIntermediateDirectories: true)
+            return url
+        }
+        let shootA = folder("客户A"), shootB = folder("客户B"), shootC = folder("客户C"), shootD = folder("客户D")
+        let clientA = folder("交付/客户A"), outsideB = folder("交付/客户B"), picked = folder("交付/先选的")
+        func read(_ url: URL) -> [String: Any] {
+            (try? Data(contentsOf: url)).flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] } ?? [:]
+        }
+
+        // 拼图：升级前全局记着「交付/客户A」。
+        let collageData = folder("data")
+        try? fm.createDirectory(at: collageData.appendingPathComponent("collage"), withIntermediateDirectories: true)
+        let collageState = collageData.appendingPathComponent("collage/state.json")
+        try? JSONSerialization.data(withJSONObject: ["export": ["outputPath": clientA.path]]).write(to: collageState)
+        func attach(_ store: CollageStore, _ shoot: URL) {
+            store.attach(sessionDir: folder("sessions/" + shoot.lastPathComponent), photoDir: shoot)
+        }
+        func own(_ store: CollageStore, _ shoot: URL) -> Bool {
+            samePath(store.outputFolder, shoot.appendingPathComponent(ImageLoader.collageExportSubfolder))
+        }
+        var store = CollageStore(dataDir: collageData)
+        attach(store, shootB)
+        check(own(store, shootB) && samePath(store.legacyExportHint, clientA),
+              "拼图：B 场默认进自己的「拼图导出/」（不进升级前记的 A 客户文件夹），并说一声以前导到哪",
+              "\(store.outputFolder?.path ?? "无") · 提示 \(store.legacyExportHint?.path ?? "无")")
+        _ = store.chooseOutputFolder(outsideB)
+        attach(store, shootA)
+        check(own(store, shootA), "拼图：B 场选过的不带到 A 场", store.outputFolder?.path ?? "无")
+        attach(store, shootB)
+        check(samePath(store.outputFolder, outsideB) && store.legacyExportHint == nil, "拼图：回到 B 场还是选过的那个",
+              store.outputFolder?.path ?? "无")
+        store = CollageStore(dataDir: collageData)
+        attach(store, shootB)
+        check(samePath(store.outputFolder, outsideB), "拼图：重开 app 还在", store.outputFolder?.path ?? "无")
+        // 导成过一次以后不再提；升级前的值原样留在全局那一项里（老版本读得到）。
+        attach(store, shootA)
+        var options = store.exportOptions
+        options.pdf = false
+        let done = CollageExportSelfTest.runExport(store, project: CollageExportSelfTest.albumProject(pages: 1),
+                                                   options: options, name: "过渡")
+        attach(store, shootC)
+        check(done?.failure == nil && own(store, shootC) && store.legacyExportHint == nil,
+              "拼图：导成过一次，以后的新场次不再提以前那个", done?.failure ?? "\(store.legacyExportHint?.path ?? "")")
+        CollageExportSelfTest.spin(1.3) { false }
+        let saved = read(collageState)["export"] as? [String: Any]
+        check(saved?["outputPath"] as? String == clientA.path, "拼图：全局那一项原样留着升级前的值", "\(saved ?? [:])")
+        // 升级前记的就在这一场里面：接着用。
+        let inside = shootD.appendingPathComponent("拼图导出/给D")
+        try? JSONSerialization.data(withJSONObject: ["export": ["outputPath": inside.path]]).write(to: collageState)
+        store = CollageStore(dataDir: collageData)
+        attach(store, shootD)
+        check(samePath(store.outputFolder, inside), "拼图：升级前记的本来就在这一场里 → 接着用", store.outputFolder?.path ?? "无")
+
+        // 水印：一样的升级前状态。
+        let wmData = folder("wm-data")
+        try? fm.createDirectory(at: wmData.appendingPathComponent("watermark"), withIntermediateDirectories: true)
+        let wmState = wmData.appendingPathComponent("watermark/state.json")
+        try? JSONSerialization.data(withJSONObject: ["outputPath": clientA.path,
+                                                     "config": ["frame": ["enabled": true]]]).write(to: wmState)
+        func photo(_ shoot: URL, _ name: String) -> URL {
+            let url = shoot.appendingPathComponent(name)
+            fm.createFile(atPath: url.path, contents: CollageExportSelfTest.jpeg(width: 96, height: 64, gray: 0.5))
+            return url
+        }
+        let a = photo(shootA, "a.jpg"), b = photo(shootB, "b.jpg"), e = photo(shootD, "d.jpg")
+        // 默认目录还没建：/private 别名按父目录比。
+        func defaultOf(_ shoot: URL) -> Bool {
+            wm.outputDir?.lastPathComponent == ExportFolderGuard.watermarkSubfolder
+                && samePath(wm.outputDir?.deletingLastPathComponent(), shoot)
+        }
+        var wm = WatermarkStore(dataDir: wmData)
+        wm.addPhotos([b])
+        check(defaultOf(shootB) && samePath(wm.legacyOutputHint, clientA),
+              "水印：B 场的照片默认进 B 的「水印导出/」，并说一声以前导到哪",
+              "\(wm.outputDir?.path ?? "无") · 提示 \(wm.legacyOutputHint?.path ?? "无")")
+        wm.chooseOutputDir(outsideB, shootDir: nil, sessions: [])
+        wm.clearPhotos()
+        wm.addPhotos([a])
+        check(defaultOf(shootA), "水印：B 场选过的不带到 A 场", wm.outputDir?.path ?? "无")
+        wm.addPhotos([b])
+        check(defaultOf(shootA) && wm.notice?.contains("不止一场") == true,
+              "水印：两场混在一个列表里：目录不换，说一声", wm.notice ?? "")
+        wm.removePhoto(a)
+        check(samePath(wm.outputDir, outsideB), "水印：A 的照片拿掉、只剩 B 的 → 换回 B 选过的", wm.outputDir?.path ?? "无")
+        wm.clearPhotos()
+        wm.addPhotos([a])
+        wm.exportAll(shootDir: nil, sessions: [])
+        CollageExportSelfTest.spin(60) { !wm.isExporting }
+        CollageExportSelfTest.spin(1.3) { false }
+        check((read(wmState)["outputPath"] as? String) == clientA.path && wm.legacyOutputHint == nil,
+              "水印：导成过一次不再提；全局那一项原样留着升级前的值", "\(read(wmState)["outputPath"] ?? "无")")
+        wm = WatermarkStore(dataDir: wmData)
+        wm.addPhotos([b])
+        check(samePath(wm.outputDir, outsideB), "水印：重开 app，B 场还是选过的那个", wm.outputDir?.path ?? "无")
+        wm = WatermarkStore(dataDir: wmData)
+        wm.chooseOutputDir(picked, shootDir: nil, sessions: [])
+        wm.addPhotos([e])
+        check(samePath(wm.outputDir, picked), "水印：先选目录、后导照片 → 用先选的那个", wm.outputDir?.path ?? "无")
     }
 
     /// 这一层的文件名（不往下走）：拦下时拍摄文件夹一个文件都不能多。

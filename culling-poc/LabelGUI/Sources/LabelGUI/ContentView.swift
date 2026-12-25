@@ -41,6 +41,8 @@ struct ContentView: View {
                 .tabItem { Label("标注校准", systemImage: "checklist") }
                 .tag(AppTab.labeling)
         }
+        // 有新版 / 问要不要自动检查（UpdateCheck.swift）：窗口最底下一条，没话说时不占地方。
+        .safeAreaInset(edge: .bottom, spacing: 0) { UpdateBanner(center: UpdateCenter.shared) }
         // 批量页多选「拼图」：切到拼图页、带照片进托盘、直接排一版。
         .onChange(of: batchStore.collageRequest) { _, request in
             guard let ids = request, !ids.isEmpty else { return }

@@ -700,7 +700,10 @@ enum CollageStyleFineArt {
             if photos[i].isMonochrome == nil { photos[i].isMonochrome = h.isMonochrome }
         }
         project.mode = .album
-        if project.canvas.seams != .fold { project.canvas = albumCanvas }
+        // 从单张排成册：上次是从哪种册子切出去的就回哪种。
+        if project.canvas.seams != .fold {
+            project.canvas = project.albumCanvas.flatMap { $0.seams == .fold ? $0 : nil } ?? albumCanvas
+        }
         project.style = style(for: project.canvas)
         project.albumTheme = .fineArt
         // 整章黑白照工程原来的（新工程默认开；之前关掉了就还是关着）。

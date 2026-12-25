@@ -47,11 +47,12 @@ enum LiveImages {
 
     /// ImageIO 直接解到目标尺寸（不整幅解码）、按 EXIF 转正。分析预览本来就是转正以后写的，带上 WithTransform 也没坏处。
     static func thumbnail(_ path: String, maxEdge: Int) -> CGImage? {
-        guard let source = CGImageSourceCreateWithURL(URL(fileURLWithPath: path, isDirectory: false) as CFURL, nil) else {
+        let url = URL(fileURLWithPath: path, isDirectory: false)
+        guard let source = CGImageSourceCreateWithURL(url as CFURL, nil) else {
             return nil
         }
         // UprightDecode：和 ImageIO 带变换逐字节一样；竖拍原图要的正好是整幅 / 1/2 1/4 1/8 时走 vImage 转正。
-        return UprightDecode.thumbnail(source, maxPixel: max(1, maxEdge))
+        return UprightDecode.thumbnail(source, url: url, maxPixel: max(1, maxEdge))
     }
 
     /// 在 1024 的预览上按人脸裁（受保护位置、原图读不到时，§10.3）：裁块用 CompareZoom.region，尺寸按预览算。

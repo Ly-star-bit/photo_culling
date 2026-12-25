@@ -1395,7 +1395,7 @@ enum CollageOpsScript {
                     let r = t.rect
                     let sizes = t.sizes.map { String(format: "%.0f", $0) }.joined(separator: "/")
                     let extra = (t.vertical ? " 竖排" : "") + (t.rotation != 0 ? " 转\(t.rotation)°" : "")
-                        + (t.body.map { " 正文=" + $0 } ?? "")
+                        + (t.body.map { " 正文=" + $0 } ?? "") + (t.truncated ? " 放不下" : "")
                     let head = String(format: "    [%@] %@/%@ (%.0f,%.0f,%.0f,%.0f) %@ %@px%@：", t.owner, t.kind, t.layer,
                                       r.minX, r.minY, r.width, r.height, t.font, sizes, extra)
                     print(head + t.lines.joined(separator: " ⏎ "))
@@ -3108,6 +3108,7 @@ enum CollageWatermarkCLI {
             // 转了 90°、带正文的才多这两个键（旧出图的 texts 不变）。
             if t.rotation != 0 { entry["rotation"] = t.rotation }
             if let body = t.body { entry["body"] = body }
+            if t.truncated { entry["truncated"] = true }
             return entry
         }
         let crops: [[String: Any]] = report.crops.map { r in

@@ -75,6 +75,13 @@ struct CollageTemplatesPage: View {
     @State private var templateToDelete: String?
     /// 「整本婚礼相册」落下来会替换现有跨页时先问的那句话（F6，store.arrangeConfirmation）。
     @State private var weddingAsk: String?
+    /// 出一期 / 按卷出印样要换掉整本、方案又满了时先问（store.albumReplaceConfirmation）。
+    @State private var kitAsk: KitAsk?
+    private struct KitAsk {
+        var kit: CollageKitID
+        var coverStep: Int
+        var message: String
+    }
 
     var body: some View {
         let _ = CollagePerf.body("模板页")
@@ -108,6 +115,15 @@ struct CollageTemplatesPage: View {
         } message: {
             Text(weddingAsk ?? "")
         }
+        .alert("换掉整本相册？存不下了", isPresented: Binding(
+            get: { kitAsk != nil },
+            set: { if !$0 { kitAsk = nil } }
+        ), presenting: kitAsk) { ask in
+            Button("换掉", role: .destructive) { store.applyKit(ask.kit, coverStep: ask.coverStep) }
+            Button("取消", role: .cancel) {}
+        } message: { ask in
+            Text(ask.message)
+        }
     }
 
     /// 托盘空时模板全灰：把原因直接写出来（以前只在悬停提示里，NU7）。
@@ -136,6 +152,8 @@ struct CollageTemplatesPage: View {
                         // 已经排好的相册：整本婚礼相册会把没锁的跨页全换掉，先问一句（F6；MCP、命令行不问）。
                         if kit == .weddingAlbum, let ask = store.arrangeConfirmation {
                             weddingAsk = ask
+                        } else if kit != .weddingAlbum, let message = store.albumReplaceConfirmation {
+                            kitAsk = KitAsk(kit: kit, coverStep: 0, message: message)
                         } else {
                             store.applyKit(kit)
                         }
@@ -144,7 +162,13 @@ struct CollageTemplatesPage: View {
                     }
                     .help(kit.summary)
                 }
-                Button("换封面（出一期）") { store.applyKit(.fashionIssue, coverStep: 1) }
+                Button("换封面（出一期）") {
+                    if let message = store.albumReplaceConfirmation {
+                        kitAsk = KitAsk(kit: .fashionIssue, coverStep: 1, message: message)
+                    } else {
+                        store.applyKit(.fashionIssue, coverStep: 1)
+                    }
+                }
                     .font(.caption)
                     .disabled(CollageStyleFashion.coverPhotoID(store.project) == nil)
                     .help("在前 \(CollageStyleFashion.coverChoices) 个主图候选里换下一张当封面，内页留着")

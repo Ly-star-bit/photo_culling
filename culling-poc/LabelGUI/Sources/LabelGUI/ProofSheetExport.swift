@@ -185,7 +185,7 @@ enum ProofFaceCrops {
     private static func decode(_ src: CGImageSource, url: URL, edge: Int,
                                full: (width: Int, height: Int)) -> CGImage? {
         guard ImageLoader.rawExtensions.contains(url.pathExtension.lowercased()) else {
-            return UprightDecode.thumbnail(src, maxPixel: edge)
+            return UprightDecode.thumbnail(src, url: url, maxPixel: edge)
         }
         guard let embedded = CGImageSourceCreateThumbnailAtIndex(src, 0, [
             kCGImageSourceThumbnailMaxPixelSize: edge,
@@ -196,8 +196,8 @@ enum ProofFaceCrops {
         return abs(got - aspect) <= aspect * 0.02 ? embedded : nil
     }
 
-    /// 缩到边长 `edge` 的正方形、画进 sRGB（真转换：微信内置浏览器不一定认 ICC）。相机直出没嵌 ICC 的 Adobe RGB 这里
-    /// 当 sRGB 画（和确认表小样一样，小样也是这么来的）。
+    /// 缩到边长 `edge` 的正方形、画进 sRGB（真转换：微信内置浏览器不一定认 ICC）。相机直出没嵌 ICC 的 Adobe RGB
+    /// 解码时已经认回来了（CameraColor），这里一起转。
     private static func srgbResized(_ image: CGImage, edge: Int) -> CGImage? {
         guard edge > 0, let ctx = CGContext(data: nil, width: edge, height: edge, bitsPerComponent: 8, bytesPerRow: 0,
                                             space: CGColorSpace(name: CGColorSpace.sRGB)!,

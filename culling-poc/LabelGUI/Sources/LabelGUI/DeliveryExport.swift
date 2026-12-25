@@ -454,9 +454,9 @@ enum SharpRenderer {
     /// Lanczos 精确缩到长边 `longEdge`，再按档位补一刀 USM。`keepColor` = 按源图的色彩空间出图（保留
     /// Adobe RGB / P3），否则真转换到 sRGB（CIContext 渲染时做色彩匹配，不是只改标签）。
     /// 返回的 fullWidth/fullHeight 是转正后的全尺寸（水印页按它折算像素单位的参数）。
-    /// `assumeSpace`：ImageIO 当成 sRGB 解、其实是别的色彩空间（相机直出的 Adobe RGB，见 `cameraAdobeRGB`）。
-    static func deliveryDownscale(_ source: CGImageSource, longEdge: Int, sharpen: DeliverySharpen,
-                                  keepColor: Bool, assumeSpace: CGColorSpace? = nil) -> WatermarkEngine.DecodedBase? {
+    /// `url` = `source` 读的那个文件（认相机直出的 Adobe RGB 要翻它，见 CameraColor）。
+    static func deliveryDownscale(_ source: CGImageSource, url: URL, longEdge: Int, sharpen: DeliverySharpen,
+                                  keepColor: Bool) -> WatermarkEngine.DecodedBase? {
         guard let full = WatermarkEngine.uprightSize(of: source) else { return nil }
         let fullLong = max(full.width, full.height)
         // 中间图解到目标的 1.5 倍就够 Lanczos 用。以前解到 2 倍：长边 2048 要 4096，比 7728 的一半还大，
@@ -465,9 +465,9 @@ enum SharpRenderer {
         // 1.5 倍也超过一半（长边 4096）时反正要整张解，就直接用整张，省掉 ImageIO 那一遍缩放。
         let wanted = longEdge * 3 / 2
         guard longEdge < fullLong,
-              let raw = WatermarkEngine.decodeUpright(source, maxPixel: wanted > fullLong / 2 ? fullLong : wanted)?.image
+              let decoded = WatermarkEngine.decodeUpright(source, url: url,
+                                                          maxPixel: wanted > fullLong / 2 ? fullLong : wanted)?.image
         else { return nil }
-        let decoded = retagged(raw, as: assumeSpace)
         // 目标尺寸按全尺寸算（和 ImageIO 直接缩到 longEdge 的结果一样大），不按中间那张的取整。
         let w = Double(decoded.width), h = Double(decoded.height)
         let scale = Double(longEdge) / Double(fullLong)
@@ -494,18 +494,6 @@ enum SharpRenderer {
         let space = keepColor && decoded.colorSpace?.model == .rgb ? decoded.colorSpace ?? sRGB : sRGB
         guard let out = context.createCGImage(image, from: extent, format: .RGBA8, colorSpace: space) else { return nil }
         return WatermarkEngine.DecodedBase(image: out, fullWidth: full.width, fullHeight: full.height)
-    }
-
-    /// 相机设成 Adobe RGB 直出的 JPEG（DCF 选项文件）：不嵌 ICC，只在 EXIF 里写 ColorSpace = 0xFFFF（未校准），
-    /// 外加互通 IFD 里的 R03。ImageIO 不认这一套，当成 sRGB 解 —— 「转 sRGB」什么也没转就标成 sRGB，出来发灰。
-    /// 没嵌 ICC、又写着未校准的 JPEG，按 Adobe RGB 认（返回它）；其余 nil。
-    static func cameraAdobeRGB(_ src: CGImageSource, url: URL, props: [CFString: Any]) -> CGColorSpace? {
-        guard (CGImageSourceGetType(src) as String?) == UTType.jpeg.identifier,
-              let exif = props[kCGImagePropertyExifDictionary] as? [CFString: Any],
-              (exif[kCGImagePropertyExifColorSpace] as? Int) == 0xFFFF,
-              WatermarkEngine.jpegSegment(of: url, marker: 0xE2, header: Data("ICC_PROFILE\0".utf8)) == nil
-        else { return nil }
-        return CGColorSpace(name: CGColorSpace.adobeRGB1998)
     }
 
     /// ImageIO 当成 sRGB 解出来的图换回该有的色彩空间（只换标签，像素不动；后面转 sRGB 时才真转换）。

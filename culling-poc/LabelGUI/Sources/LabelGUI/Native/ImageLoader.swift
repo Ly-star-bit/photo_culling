@@ -55,7 +55,11 @@ enum ImageLoader {
     }
 
     struct Loaded {
+        /// 量指标、跑 Vision 用的分析图（色彩标签照 ImageIO 解的）。
         let image: CGImage
+        /// 写预览用的同一张图：相机直出的 Adobe RGB 认回了色彩（CameraColor），画进 sRGB 预览时真转换；别的照片
+        /// 就是 `image` 本身。分开两张：判决和以前一样。
+        let display: CGImage
         let captureTime: Date?
         /// EXIF SubSecTimeOriginal as a fraction of a second (0 when absent):
         /// burst frames share the same whole second, this breaks the tie.
@@ -87,6 +91,46 @@ enum ImageLoader {
         let decodeURL: URL
         /// 上一次的 id 是按文件大小 + 修改时间认回来的（改了名、挪了子文件夹，PreviousIDs.match 第三遍，EC-02）。
         var refound = false
+        /// RAW 配着一张相机直出（JPG / HEIF）：配对那张坏了（截断、0 字节、解不开）时改从 RAW 解（AnalysisEngine）。
+        var isRawPair: Bool { ImageLoader.isRawPair(raw: primaryURL.path, decode: decodeURL.path) }
+    }
+
+    /// `raw` 是 RAW、`decode` 是另一张不是 RAW 的（RAW+JPG / RAW+HEIF 一对）。
+    static func isRawPair(raw: String, decode: String) -> Bool {
+        raw != decode
+            && rawExtensions.contains((raw as NSString).pathExtension.lowercased())
+            && !rawExtensions.contains((decode as NSString).pathExtension.lowercased())
+    }
+
+    /// 扫文件夹时整个没读进来的子文件夹：里面的照片既不在网格里、也不算「解不开」，不说出来就是悄悄漏掉。
+    struct SkippedFolder: Codable, Equatable, Sendable {
+        enum Reason: String, Codable, Sendable {
+            /// 列不出来（权限、I/O）。
+            case unreadable
+            /// 链接进来的文件夹（符号链接）：不跟进去（可能指到任何地方，里面的照片移废片、写 XMP 会碰到场次外的文件）。
+            case link
+            /// 链接指的位置打不开（盘没挂上、目标删了）。
+            case brokenLink = "broken_link"
+        }
+        /// 相对拍摄文件夹的路径。
+        let path: String
+        let reason: Reason
+
+        var text: String {
+            switch reason {
+            case .unreadable: return "\(path)（读不了，看一下权限）"
+            case .link: return "\(path)（是链接过来的文件夹，不跟进去）"
+            case .brokenLink: return "\(path)（链接指的位置打不开）"
+            }
+        }
+
+        /// 状态栏、分析结束那句用（没有 = nil）。
+        static func note(_ folders: [SkippedFolder]) -> String? {
+            guard !folders.isEmpty else { return nil }
+            let list = FailureNames.list(folders.map(\.text), unit: "个")
+            return "\(folders.count) 个子文件夹没读、里面的照片没算进来: " + list
+                + " —— 要算进来的话把真的文件夹放进这个拍摄文件夹（或单独打开它）再分析"
+        }
     }
 
     /// 照片文件夹的顶层列得出来吗（审查 D03）：列得出来 = nil；列不出来 = 给人看的话 —— 被系统隐私权限（桌面、文稿、下载、
@@ -108,17 +152,30 @@ enum ImageLoader {
     /// previous：上一次分析给每张照片起的 id（AnalysisEngine 从旧 manifest 建，见 PhotoIDMemory.swift）——
     /// 认得出来的照片沿用旧 id，只给新来的起名。
     static func listPhotos(in directory: URL, previous: PreviousIDs = PreviousIDs()) -> [PhotoFile] {
+        scan(in: directory, previous: previous).photos
+    }
+
+    /// listPhotos 外加没读进来的子文件夹（SkippedFolder）：分析结果要带回去、说清楚。
+    static func scan(in directory: URL, previous: PreviousIDs = PreviousIDs()) -> (photos: [PhotoFile], skipped: [SkippedFolder]) {
         let fm = FileManager.default
         var images: [URL] = []
+        var skipped: [SkippedFolder] = []
+        let relative = PathRelativizer(roots: [directory.path])
+        func skip(_ url: URL, _ reason: SkippedFolder.Reason) {
+            let folder = SkippedFolder(path: relative.relative(url.path) ?? url.lastPathComponent, reason: reason)
+            if !skipped.contains(where: { $0.path == folder.path }) { skipped.append(folder) }
+        }
         // 不用 .skipsHiddenFiles：它也会跳过带「隐藏」标记的文件 —— FAT 卡上的隐藏属性（尼康等的「隐藏图像」）
         // 就是这个标记，那些是真照片；直接打开卡、或者访达拷出来的文件夹（标记会跟着拷）里它们被悄悄跳过，
         // 网格里没有、也不算「无法解析」。和存储卡导入一样，只跳过名字以点开头的（._ 文件、.Trashes）。
-        // 读不了的子文件夹（权限、I/O）跳过、接着往下列（和以前一样），只记一行日志：一个子文件夹不该让整场分析失败。
+        // 读不了的子文件夹（权限、I/O）跳过、接着往下列（和以前一样）：一个子文件夹不该让整场分析失败。跳过的带回去说清楚。
         let skipUnreadable: (URL, Error) -> Bool = { url, error in
             AppLog.warning("analysis", "列照片时跳过读不了的 \(url.path)：\(Diagnostics.describeIO(error))")
+            skip(url, .unreadable)
             return true
         }
-        if let enumerator = fm.enumerator(at: directory, includingPropertiesForKeys: [.isRegularFileKey, .isDirectoryKey],
+        if let enumerator = fm.enumerator(at: directory,
+                                          includingPropertiesForKeys: [.isRegularFileKey, .isDirectoryKey, .isSymbolicLinkKey],
                                           options: [.skipsPackageDescendants], errorHandler: skipUnreadable) {
             for case let url as URL in enumerator {
                 if url.lastPathComponent.hasPrefix(".") {
@@ -128,6 +185,24 @@ enum ImageLoader {
                 if url.hasDirectoryPath, excludedSubfolders.contains(url.lastPathComponent) {
                     enumerator.skipDescendants()
                     continue
+                }
+                // 链接进来的文件夹枚举器不跟进去，以前一声不响；指到本场里面的不用说（那些照片按真实位置列过了）。
+                if (try? url.resourceValues(forKeys: [.isSymbolicLinkKey]))?.isSymbolicLink == true {
+                    var isDir: ObjCBool = false
+                    if fm.fileExists(atPath: url.path, isDirectory: &isDir) {
+                        if isDir.boolValue {
+                            let target = url.resolvingSymlinksInPath().standardizedFileURL.path
+                            let root = directory.resolvingSymlinksInPath().standardizedFileURL.path
+                            if !excludedSubfolders.contains(url.lastPathComponent), target != root,
+                               !target.hasPrefix(root + "/") {
+                                skip(url, .link)
+                            }
+                            continue
+                        }
+                    } else if url.pathExtension.isEmpty {
+                        skip(url, .brokenLink)
+                        continue
+                    }
                 }
                 // 名字像照片的文件夹（「客户挑的.jpg」）不是照片：以前被当成一张、报解析失败（EC-06）。里面的照片照常往下列。
                 if imageExtensions.contains(url.pathExtension.lowercased()), !Self.isDirectory(url) {
@@ -224,7 +299,7 @@ enum ImageLoader {
             let candidate = usedIDs.contains(bare) ? "\(pathScopedID(url))_\(ext)" : bare
             return PhotoFile(stem: claim(candidate), primaryURL: url, decodeURL: url)
         }
-        return paired + extraFiles
+        return (paired + extraFiles, skipped.sorted { $0.path < $1.path })
     }
 
     /// 枚举器给的 URL 是不是文件夹：只对扩展名像照片的那几个问（预取过 isDirectoryKey，不另外 stat）。
@@ -292,7 +367,8 @@ enum ImageLoader {
             bodySerial = Self.bodySerial(in: props)
         }
 
-        return Loaded(image: image, captureTime: captureTime, captureSubsec: captureSubsec,
+        let display = SharpRenderer.retagged(image, as: CameraColor.assumed(url: url, source: source))
+        return Loaded(image: image, display: display, captureTime: captureTime, captureSubsec: captureSubsec,
                       cameraModel: cameraModel, bodySerial: bodySerial,
                       shutterSec: shutterSec, aperture: aperture, iso: iso,
                       focal35: focal35, lensModel: lensModel)
@@ -322,6 +398,75 @@ enum ImageLoader {
         guard let source = CGImageSourceCreateWithURL(url as CFURL, [kCGImageSourceShouldCache: false] as CFDictionary),
               let props = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any] else { return nil }
         return bodySerial(in: props) ?? ""
+    }
+
+    /// 文件不完整（读卡出错、拷贝中断、网盘只同步了一半）：ImageIO 照样解得开，缺的那截补灰 / 补黑，判决就按假画面走。
+    /// JPEG、PNG、HEIF 各按自己的结束结构看；别的格式不查。
+    static func fileTruncated(_ url: URL) -> Bool {
+        switch url.pathExtension.lowercased() {
+        case "jpg", "jpeg": return jpegTruncated(url)
+        case "png": return pngTruncated(url)
+        case "heic", "heif", "hif", "avif": return heifTruncated(url)
+        default: return false
+        }
+    }
+
+    /// PNG 按块走：8 字节签名，之后每块 4 字节长度 + 4 字节类型 + 数据 + 4 字节 CRC。走到 IEND 就是完整的
+    /// （IEND 后面接什么都不管）；一块超出文件、走到文件尾也没见到 IEND = 截断。签名不对的不算（别冤枉好片）。
+    static func pngTruncated(_ url: URL) -> Bool {
+        guard let data = try? Data(contentsOf: url, options: .alwaysMapped) else { return false }
+        return data.withUnsafeBytes { (raw: UnsafeRawBufferPointer) -> Bool in
+            let b = raw.bindMemory(to: UInt8.self)
+            let n = b.count
+            let signature: [UInt8] = [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]
+            guard n > 8, (0..<8).allSatisfy({ b[$0] == signature[$0] }) else { return false }
+            var i = 8
+            while i + 8 <= n {
+                let length = (0..<4).reduce(0) { $0 << 8 | Int(b[i + $1]) }
+                if b[i + 4] == 0x49, b[i + 5] == 0x45, b[i + 6] == 0x4E, b[i + 7] == 0x44 { return false }  // IEND
+                i += 12 + length
+            }
+            return true
+        }
+    }
+
+    /// HEIF（HEIC / HIF / AVIF）按最外层的盒子走：4 字节长度 + 4 字节类型（长度 1 = 后面跟 8 字节的长度，0 = 到文件尾）。
+    /// meta / mdat / moov 这几个主体盒子超出文件 = 截断；别的盒子超出、而 meta 和 mdat 都已经完整的，当尾随数据
+    /// （有的相机 / 手机在图后面接别的东西）。开头不是 ftyp 的不算。
+    static func heifTruncated(_ url: URL) -> Bool {
+        guard let data = try? Data(contentsOf: url, options: .alwaysMapped) else { return false }
+        return data.withUnsafeBytes { (raw: UnsafeRawBufferPointer) -> Bool in
+            let b = raw.bindMemory(to: UInt8.self)
+            let n = b.count
+            func number(_ at: Int, _ count: Int) -> UInt64 {
+                (0..<count).reduce(UInt64(0)) { $0 << 8 | UInt64(b[at + $1]) }
+            }
+            func type(_ at: Int) -> String { String(decoding: (at..<(at + 4)).map { b[$0] }, as: UTF8.self) }
+            guard n >= 12, type(4) == "ftyp" else { return false }
+            var i = 0
+            var seen = Set<String>()
+            while i + 8 <= n {
+                var size = number(i, 4)
+                let name = type(i + 4)
+                var header: UInt64 = 8
+                if size == 1 {
+                    guard i + 16 <= n else { return !(seen.contains("meta") && seen.contains("mdat")) }
+                    size = number(i + 8, 8)
+                    header = 16
+                } else if size == 0 {
+                    return false
+                }
+                if size < header { return false }  // 不是盒子结构了
+                if size > UInt64(n - i) {
+                    if ["meta", "mdat", "moov"].contains(name) { return true }
+                    return !(seen.contains("meta") && seen.contains("mdat"))
+                }
+                seen.insert(name)
+                i += Int(size)
+            }
+            // 尾巴上剩半个盒子头、图的数据还一点没见着：也是截断。
+            return i < n && seen.contains("meta") && !seen.contains("mdat") && !seen.contains("moov")
+        }
     }
 
     /// JPEG 尾巴被截掉了（读卡出错、拷贝中断、网盘只同步了一半）：ImageIO 把缺的部分补成灰照样解码，

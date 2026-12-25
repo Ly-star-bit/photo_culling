@@ -10,6 +10,8 @@ struct ClientImportSheet: View {
     @ObservedObject var store: BatchStore
     @Binding var isPresented: Bool
     @State private var text: String
+    /// 没带表号时换过的那张确认表（nil = 最后一张）。
+    @State private var sheetChoice: String?
 
     init(store: BatchStore, isPresented: Binding<Bool>, text: String = "") {
         self.store = store
@@ -22,7 +24,7 @@ struct ClientImportSheet: View {
         "文件名后面写的修图要求（「DSCF7207 备注：去路人」「7207 黑白」）存成客户备注，复制原片时写成「精修要求.csv」。"
 
     var body: some View {
-        let resolution = store.resolveClientReply(text)
+        let resolution = store.resolveClientReply(text, sheetID: sheetChoice)
         let lines = ClientReply.summary(resolution, existing: store.clientPicks)
         let empty = text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         return VStack(alignment: .leading, spacing: 12) {
@@ -43,6 +45,10 @@ struct ClientImportSheet: View {
             }
             if !empty {
                 preview(lines, hasUnknown: !resolution.unknown.isEmpty)
+                // 发过不止一张确认表、回复没带表号：能换一张认（换过以后这一行一直在，好换回去）。
+                if resolution.header == nil, resolution.distinctSheets >= 2, resolution.usedSheet || sheetChoice != nil {
+                    sheetPicker
+                }
             }
             HStack {
                 Spacer()
@@ -60,11 +66,21 @@ struct ClientImportSheet: View {
         .frame(width: 540)
     }
 
+    private var sheetPicker: some View {
+        let latest = store.proofSheets.last?.id ?? ""
+        let selection = Binding(get: { sheetChoice ?? latest }, set: { sheetChoice = $0 == latest ? nil : $0 })
+        return Picker("编号按哪张表认", selection: selection) {
+            ForEach(store.proofSheets.reversed(), id: \.id) { sheet in
+                Text(sheet.title).tag(sheet.id)
+            }
+        }
+    }
+
     private func preview(_ lines: [String], hasUnknown: Bool) -> some View {
         VStack(alignment: .leading, spacing: 4) {
             ForEach(Array(lines.enumerated()), id: \.offset) { index, line in
-                // 只凭表上编号认的备注（「12 去路人」）那一行也标橙：编号认错了，备注就记到别的照片上（优化分析 NR2）。
-                let warn = (index == 0 && hasUnknown) || line.hasPrefix(ClientReply.numberedNotePrefix)
+                // 认错了会选错照片、记错备注的那几行也标橙（ClientReply.warns，优化分析 NR2）。
+                let warn = (index == 0 && hasUnknown) || ClientReply.warns(line)
                 Text(line)
                     .font(index == 0 ? .callout.bold() : .caption)
                     .foregroundStyle(warn ? AppPalette.warning : Color.primary)
@@ -105,7 +121,7 @@ extension ClientReply {
 //
 // LABELGUI_DATA_DIR=<临时> LabelGUI --proof-sheet <照片文件夹> --out <x.html> [--scope picks|picks+usable] [--ids a,b] [--quota N]
 //     [--with-watermark [--signature sig.png] [--watermark-text 样片]]（不叫 --watermark：那是 main.swift 里单张水印的入口）
-// LABELGUI_DATA_DIR=<临时> LabelGUI --client-import <照片文件夹> (--text <回复.txt> | --clear) [--apply] [--undo]
+// LABELGUI_DATA_DIR=<临时> LabelGUI --client-import <照片文件夹> (--text <回复.txt> | --clear) [--sheet <表号>] [--apply] [--undo]
 // LABELGUI_DATA_DIR=<临时> LabelGUI --copy-list <照片文件夹> --format lr|c1|lines [--scope all|picks|usable|client] [--ids a,b]
 // LABELGUI_DATA_DIR=<临时> LabelGUI --copy-originals <照片文件夹> --dest <目录> [--scope ...] [--ids a,b]
 // 都会读写这一场的会话目录（确认表记录、客户选中、复制目标），所以必须给临时数据目录。
@@ -227,7 +243,7 @@ enum ClientPicksCLI {
                 print("--client-import 要 --text <文件>（或 --clear）")
                 exit(1)
             }
-            let r = store.resolveClientReply(text)
+            let r = store.resolveClientReply(text, sheetID: option("--sheet"))
             for line in ClientReply.summary(r, existing: store.clientPicks) { print("预览: " + line) }
             print("认出: " + (r.ids.isEmpty ? "-" : r.ids.joined(separator: " ")))
             print("没认出: " + (r.unknown.isEmpty ? "-" : r.unknown.joined(separator: " | ")))

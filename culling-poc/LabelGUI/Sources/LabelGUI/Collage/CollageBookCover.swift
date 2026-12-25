@@ -174,6 +174,7 @@ struct CollageBookCover: Codable, Hashable {
         if let estimate = cover.spineEstimateNote(spreads: spreads) {
             out.append(CollagePreflightIssue(kind: .spine, severity: .warn, page: nil, message: "封面：" + estimate))
         }
+        out += cover.overflowIssues(project: project, hints: hints)
         let narrow = cover.spineNarrowNote(spreads: spreads).map { [(photo: String?.none, text: $0)] } ?? []
         let faces = cover.faceWarningItems(project: project, hints: hints).map { (photo: Optional($0.photo), text: $0.text) }
         out += (narrow + faces).map {
@@ -213,6 +214,22 @@ struct CollageBookCover: Codable, Hashable {
                                              message: "封面：\(name) 放大到 \(pct)%：\(tail)，少裁一点或缩小那一格"))
         }
         return out
+    }
+
+    /// 封面上的正文放不下（同跨页的「文字放不下」，拦）。
+    func overflowIssues(project: CollageProject, hints: [String: CollageCrop.Hints]) -> [CollagePreflightIssue] {
+        let page = editPage
+        guard CollagePreflight.hasBodyText(page) else { return [] }
+        var frontProject = project
+        frontProject.canvas = Self.frontCanvas(project.canvas)
+        frontProject.pages = []
+        return CollagePreflight.textRecords(page: page, project: frontProject, hints: hints)
+            .filter(\.truncated)
+            .map {
+                CollagePreflightIssue(kind: .cover, severity: .block, page: nil,
+                                      path: CollagePreflight.owner($0.owner, page: page).0,
+                                      message: "封面：" + CollagePreflight.overflowText($0))
+            }
     }
 
     // MARK: 照片
